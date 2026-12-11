@@ -4,6 +4,23 @@ const sendSMS = require('../utils/sms');
 const Payment = require('../models/Payment');
 const Order = require('../models/Order');
 
+// M-Pesa sends TransactionDate as YYYYMMDDHHmmss in East Africa Time
+// (e.g. 20261210192942). payments.transaction_date is TIMESTAMPTZ, and
+// PostgreSQL rejects the raw value ("date/time field value out of range"),
+// which made Payment.save() throw before the order could be marked paid.
+// Convert it to an ISO timestamp first; return null if unparseable.
+const parseMpesaTransactionDate = (value) => {
+    if (!value) return null;
+    const match = String(value).match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/);
+    if (!match) {
+        const parsed = new Date(value);
+        return isNaN(parsed) ? null : parsed.toISOString();
+    }
+    const [, year, month, day, hour, minute, second] = match;
+    // EAT is UTC+3, so subtract 3 hours to get UTC.
+    return new Date(Date.UTC(+year, +month - 1, +day, +hour - 3, +minute, +second)).toISOString();
+};
+
 // @desc    Initiate STK Push
 // @route   POST /api/payments/stkpush
 // @access  Private
@@ -139,7 +156,7 @@ const mpesaCallback = async (req, res) => {
 
             payment.status = 'completed';
             payment.mpesaReceiptNumber = mpesaReceiptItem?.Value;
-            payment.transactionDate = dateItem?.Value; // Needs formatting likely
+            payment.transactionDate = parseMpesaTransactionDate(dateItem?.Value);
             payment.resultDesc = ResultDesc;
             await Payment.save(payment);
 
@@ -184,4 +201,4 @@ const mpesaCallback = async (req, res) => {
     }
 };
 
-module.exports = { initiateStkPush, mpesaCallback };
+module.exports = { initiateStkPush, mpesaCallback, parseMpesaTransactionDate };
