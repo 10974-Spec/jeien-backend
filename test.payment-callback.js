@@ -97,6 +97,63 @@ async function run() {
     assert.strictEqual(order.status, 'paid', 'order status should be paid');
 
     console.log('PASS: successful M-Pesa callback marks order PAID');
+
+    const call = async (stkCallback) => {
+        let code = 200;
+        const r = {
+            status: (c) => { code = c; return r; },
+            json: () => r,
+            send: () => r,
+        };
+        await mpesaCallback({ body: { Body: { stkCallback } } }, r);
+        return code;
+    };
+    const reset = () => {
+        payment.status = 'pending';
+        payment.mpesaReceiptNumber = undefined;
+        payment.transactionDate = undefined;
+        order.isPaid = false;
+        order.paidAt = null;
+        order.status = 'pending';
+    };
+    const success = (overrides = {}) => ({
+        MerchantRequestID: '29115-34620561-1',
+        CheckoutRequestID: 'ws_CO_TEST123',
+        ResultCode: 0,
+        ResultDesc: 'The service request is processed successfully.',
+        CallbackMetadata: {
+            Item: [
+                { Name: 'Amount', Value: 20 },
+                { Name: 'MpesaReceiptNumber', Value: 'TKB7XYZ123' },
+                { Name: 'TransactionDate', Value: 20261210192942 },
+                { Name: 'PhoneNumber', Value: 254746917511 },
+            ],
+        },
+        ...overrides,
+    });
+
+    // ResultCode arriving as a string must still count as success.
+    reset();
+    assert.strictEqual(await call(success({ ResultCode: '0' })), 200);
+    assert.strictEqual(order.isPaid, true, 'string ResultCode "0" should mark order paid');
+    console.log('PASS: string ResultCode "0" marks order PAID');
+
+    // Success without CallbackMetadata must not crash before marking paid.
+    reset();
+    const noMeta = success();
+    delete noMeta.CallbackMetadata;
+    assert.strictEqual(await call(noMeta), 200);
+    assert.strictEqual(order.isPaid, true, 'missing metadata should still mark order paid');
+    console.log('PASS: success without CallbackMetadata marks order PAID');
+
+    // Duplicate callback after payment completed but order never marked paid
+    // (previous callback failed between the two saves) must reconcile.
+    reset();
+    payment.status = 'completed';
+    assert.strictEqual(await call(success()), 200);
+    assert.strictEqual(order.isPaid, true, 'duplicate callback should reconcile unpaid order');
+    assert.strictEqual(order.status, 'paid');
+    console.log('PASS: duplicate callback reconciles order to PAID');
 }
 
 run().catch((err) => {

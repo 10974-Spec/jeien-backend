@@ -35,7 +35,11 @@ app.use(cors({
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 200,
-    message: 'Too many requests from this IP, please try again later.'
+    message: 'Too many requests from this IP, please try again later.',
+    // Never rate-limit Safaricom's payment callback: a 429 there means a
+    // paid order never gets marked paid. (Behind nginx without trust proxy,
+    // every visitor also shares one bucket, so the limit is easy to hit.)
+    skip: (req) => req.path === '/api/payments/callback'
 });
 app.use(limiter);
 

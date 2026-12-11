@@ -46,7 +46,13 @@ const initiateStkPush = async (req, res) => {
         const passkey = process.env.MPESA_PASSKEY;
         const password = Buffer.from(shortCode + passkey + timestamp).toString('base64');
 
-        const callbackUrl = `${process.env.API_URL}/api/payments/callback`;
+        const callbackUrl = `${(process.env.API_URL || '').replace(/\/$/, '')}/api/payments/callback`;
+        // Log the exact URL Safaricom will call back. If paid orders stay
+        // PENDING, check this first: it must be the public HTTPS address of
+        // THIS backend (an http:// URL gets a 301 redirect from nginx, which
+        // Safaricom does not follow for POST callbacks, and a stale domain
+        // means the callback never arrives here at all).
+        console.log(`[M-Pesa] STK push for order ${orderId}, callback URL: ${callbackUrl}`);
 
         const stkUrl =
             process.env.MPESA_ENV === 'production'
@@ -135,20 +141,36 @@ const mpesaCallback = async (req, res) => {
 
         const { MerchantRequestID, CheckoutRequestID, ResultCode, ResultDesc, CallbackMetadata } = Body.stkCallback;
 
+        console.log(`[M-Pesa] Callback received: CheckoutRequestID=${CheckoutRequestID} ResultCode=${ResultCode}`);
+
         const payment = await Payment.findOne({ checkoutRequestID: CheckoutRequestID });
 
         if (!payment) {
-            console.error('Payment not found for callback', CheckoutRequestID);
+            console.error('[M-Pesa] Payment not found for callback', CheckoutRequestID);
             return res.status(404).send('Payment not found');
         }
 
         if (payment.status === 'completed') {
+            // Payment was recorded but a previous callback may have failed
+            // before marking the order paid (the two saves are not atomic).
+            // Reconcile instead of short-circuiting, or the order would stay
+            // PENDING/Unpaid forever despite the customer having paid.
+            const existingOrder = await Order.findById(payment.order);
+            if (existingOrder && !existingOrder.isPaid) {
+                existingOrder.isPaid = true;
+                existingOrder.paidAt = existingOrder.paidAt || new Date().toISOString();
+                existingOrder.status = 'paid';
+                await Order.save(existingOrder);
+                console.log(`[M-Pesa] Reconciled order ${existingOrder._id} to PAID on duplicate callback`);
+            }
             return res.json({ result: 'already_processed' });
         }
 
-        if (ResultCode === 0) {
-            // Success
-            const metadataItems = CallbackMetadata.Item;
+        if (Number(ResultCode) === 0) {
+            // Success. CallbackMetadata should always be present on success,
+            // but never let a missing/odd shape crash the callback before the
+            // order is marked paid.
+            const metadataItems = CallbackMetadata?.Item || [];
             const amountItem = metadataItems.find(item => item.Name === 'Amount');
             const mpesaReceiptItem = metadataItems.find(item => item.Name === 'MpesaReceiptNumber');
             const phoneItem = metadataItems.find(item => item.Name === 'PhoneNumber');
@@ -173,6 +195,7 @@ const mpesaCallback = async (req, res) => {
                 };
                 order.status = 'paid';
                 await Order.save(order);
+                console.log(`[M-Pesa] Order ${order._id} marked PAID (receipt ${mpesaReceiptItem?.Value || 'n/a'})`);
 
                 // Format Phone Number for SMS (ensure starting with +)
                 const rawPhone = payment.phoneNumber?.toString() || order.shippingAddress?.phone || (order.user && order.user.phone);
