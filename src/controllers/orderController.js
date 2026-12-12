@@ -2,6 +2,7 @@ const Order = require('../models/Order');
 const Product = require('../models/Product');
 const Payout = require('../models/Payout');
 const Setting = require('../models/Setting');
+const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliation');
 
 // @desc    Create new order
 // @route   POST /api/orders
@@ -76,6 +77,8 @@ const getOrderById = async (req, res) => {
                 return res.status(401).json({ message: 'Not authorized' });
             }
         }
+        // Heal a paid-but-PENDING order if the M-Pesa callback never landed.
+        await reconcileOrder(order);
         res.json(order);
     } else {
         res.status(404).json({ message: 'Order not found' });
@@ -171,6 +174,7 @@ const updateOrderToCompleted = async (req, res) => {
 // @access  Private
 const getMyOrders = async (req, res) => {
     const orders = await Order.find({ user: req.user._id });
+    await reconcileOrders(orders);
     res.json(orders);
 };
 
@@ -179,6 +183,7 @@ const getMyOrders = async (req, res) => {
 // @access  Private/Admin
 const getOrders = async (req, res) => {
     const orders = await Order.find({});
+    await reconcileOrders(orders);
     res.json(orders);
 };
 

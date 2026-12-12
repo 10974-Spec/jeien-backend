@@ -39,6 +39,12 @@ const Payment = {
         }
         return null;
     },
+    async findByOrder(orderId) {
+        const { rows } = await pool.query(
+            'SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC', [orderId]
+        );
+        return rows.map(rowToPayment);
+    },
     async find(filter = {}) {
         const { rows } = await pool.query(
             `SELECT p.*,
