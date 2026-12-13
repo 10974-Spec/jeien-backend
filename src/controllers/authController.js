@@ -8,6 +8,7 @@ const ActionLog = require('../models/ActionLog');
 const { pool } = require('../config/db');
 const sendSMS = require('../utils/sms');
 const { normalizePhone, hashOtp, generateOtp, verifyOtpHash, OTP_TTL_MS, MAX_ATTEMPTS } = require('../utils/vendorOtp');
+const { phoneOnlyVendorLogin } = require('../utils/vendorPhone');
 
 // helper to fire-and-forget a notification
 const notify = (type, title, message, data = {}) =>
@@ -253,4 +254,16 @@ const verifyVendorOtp=async(req,res)=>{try{
  res.json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,storeName:user.storeName,token:generateToken(user._id),nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description)'});
 }catch(e){res.status(500).json({message:e.message});}};
 
-module.exports = { requestVendorOtp, verifyVendorOtp, registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword };
+// POST /api/auth/vendor/phone-login {phone,name?,storeName?,storeDescription?}
+// Phone number only: no password, no OTP. Creates the vendor on first use,
+// logs in afterwards. WARNING: knowing a number is enough to act as that
+// vendor (impersonation risk) — rate-limited, new vendors pending, products
+// pending approval. OTP endpoints above remain as the verified option.
+const vendorPhoneLogin=async(req,res)=>{try{
+ const {user,created}=await phoneOnlyVendorLogin({User,body:req.body});
+ if(created) notify('new_vendor',`New Vendor: ${user.name}`,`${user.phone} registered as a vendor (phone-only, unverified).`,{userId:user._id});
+ await ActionLog.create({user:user._id,emailAttempted:user.phone,action:'login_success',status:'success',ipAddress:req.ip||'0.0.0.0',deviceInfo:req.headers['user-agent']||'Unknown Device'}).catch(()=>{});
+ res.status(created?201:200).json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,isVerified:user.isVerified,storeName:user.storeName,token:generateToken(user._id),authMethod:'phone_only',created,nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description). Products appear on jeien.com after approval.'});
+}catch(e){res.status(e.status||500).json({message:e.message});}};
+
+module.exports = { vendorPhoneLogin, requestVendorOtp, verifyVendorOtp, registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword };
