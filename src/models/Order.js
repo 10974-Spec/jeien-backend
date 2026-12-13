@@ -12,7 +12,10 @@ const rowToOrder = (row) => {
         totalPrice: parseFloat(row.total_price || 0),
         isPaid: row.is_paid,
         paidAt: row.paid_at,
-        status: row.is_paid && (!row.status || String(row.status).toLowerCase()==='pending') ? 'paid' : row.status,
+        // Invoice truth is is_paid: paid+pending reads 'paid', and an unpaid
+        // row can never read 'paid' (admin status edits included).
+        status: row.is_paid && (!row.status || String(row.status).toLowerCase()==='pending') ? 'paid'
+            : (!row.is_paid && String(row.status).toLowerCase()==='paid' ? 'pending' : row.status),
         paymentStatus: row.is_paid ? 'PAID' : 'PENDING',
         invoiceStatus: row.is_paid ? 'PAID' : 'PENDING',
         createdAt: row.created_at, updatedAt: row.updated_at,
@@ -203,3 +206,4 @@ const Order = {
 };
 
 module.exports = Order;
+module.exports.rowToOrder = rowToOrder; // exported for mock tests

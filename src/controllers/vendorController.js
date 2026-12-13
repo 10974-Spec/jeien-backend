@@ -39,7 +39,7 @@ const getVendorProfile = async (req, res) => {
             return res.status(404).json({ message: 'Vendor not found' });
         }
 
-        const products = await Product.find({ vendor: vendor._id, isActive: true });
+        const products = await Product.find({ vendor: vendor._id, isActive: true, isApproved: true });
 
         let isFollowing = false;
         if (req.user) {
@@ -57,7 +57,7 @@ const getVendorProfile = async (req, res) => {
                 location: "Global",
                 joined: new Date(vendor.createdAt).toDateString(),
                 description: vendor.storeDescription,
-                isVerified: true,
+                isVerified: Boolean(vendor.isVerified && vendor.vendorStatus === 'approved'),
                 rating: 4.8,
                 reviews: 124
             },

@@ -52,8 +52,17 @@ const getMyProducts = async (req, res) => {
 const getProductById = async (req, res) => {
     try {
         const product = await Product.findById(req.params.id, true); // true = populate vendor
-        if (product) res.json(product);
-        else res.status(404).json({ message: 'Product not found' });
+        if (!product) return res.status(404).json({ message: 'Product not found' });
+        // Pending/inactive products are not public: only the owning vendor
+        // or an admin may preview them (quick uploads included).
+        if (!(product.isApproved && product.isActive)) {
+            const vendorId = product.vendor?._id?.toString() || product.vendor?.toString();
+            const isOwner = req.user && vendorId === req.user._id.toString();
+            if (!isOwner && req.user?.role !== 'admin') {
+                return res.status(404).json({ message: 'Product not found' });
+            }
+        }
+        res.json(product);
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -62,6 +71,15 @@ const getProductById = async (req, res) => {
 const createProduct = async (req, res) => {
     try {
         const { name, price, description, category, stock, originalPrice, sizes, colors, tags, salesType, wholesalePrice, wholesaleMinQty } = req.body;
+        if (!name || !String(name).trim() || !description || !String(description).trim() || !category) {
+            return res.status(400).json({ message: 'Name, description and category are required' });
+        }
+        if (!Number.isFinite(Number(price)) || Number(price) <= 0) {
+            return res.status(400).json({ message: 'Enter a valid price in KSh' });
+        }
+        if (stock !== undefined && (!Number.isInteger(Number(stock)) || Number(stock) < 0)) {
+            return res.status(400).json({ message: 'Enter a valid stock quantity' });
+        }
         let images = [];
         if (req.files) images = req.files.map(f => f.path);
 
@@ -78,6 +96,7 @@ const createProduct = async (req, res) => {
             wholesaleMinQty: wholesaleMinQty || 5,
             vendor: req.user._id,
             isApproved: false, // Requires admin approval
+            isActive: false, // Hidden everywhere public until approved
         });
 
         res.status(201).json(product);
@@ -96,11 +115,17 @@ const updateProduct = async (req, res) => {
             return res.status(401).json({ message: 'Not authorized' });
         }
 
+        if (price !== undefined && (!Number.isFinite(Number(price)) || Number(price) <= 0)) {
+            return res.status(400).json({ message: 'Enter a valid price in KSh' });
+        }
+        if (stock !== undefined && (!Number.isInteger(Number(stock)) || Number(stock) < 0)) {
+            return res.status(400).json({ message: 'Enter a valid stock quantity' });
+        }
         product.name = name || product.name;
-        product.price = price !== undefined ? price : product.price;
+        product.price = price !== undefined ? Number(price) : product.price;
         product.description = description || product.description;
         product.category = category || product.category;
-        product.stock = stock !== undefined ? stock : product.stock;
+        product.stock = stock !== undefined ? Number(stock) : product.stock;
         product.originalPrice = originalPrice !== undefined ? originalPrice : product.originalPrice;
         if (isActive !== undefined) product.isActive = isActive;
         if (sizes) product.sizes = Array.isArray(sizes) ? sizes : sizes.split(',').map(s => s.trim());
@@ -116,8 +141,9 @@ const updateProduct = async (req, res) => {
             product.images = req.body.replaceImages ? newImages : [...product.images, ...newImages];
         }
 
-        // Editing resets approval for vendor edits (not admin edits)
-        if (req.user.role !== 'admin') product.isApproved = false;
+        // Editing resets approval for vendor edits (not admin edits), and
+        // hides the product again until an admin re-approves it.
+        if (req.user.role !== 'admin') { product.isApproved = false; product.isActive = false; }
 
         const updated = await Product.save(product);
         res.json(updated);

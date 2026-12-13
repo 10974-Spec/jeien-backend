@@ -26,6 +26,14 @@ const phoneOnlyVendorLogin = async ({ User, body = {} }) => {
     throw err;
   }
 
+  const clean = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+  const name = clean(body.name, 120);
+  const storeName = clean(body.storeName, 120);
+  const email = clean(body.email, 254)?.toLowerCase() || null;
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw Object.assign(new Error('Enter a valid email address'), { status: 400 });
+  }
+
   let user = await findVendorByPhone(User, phone);
   if (!user) {
     // Same number registered as buyer/admin must not silently become vendor.
@@ -37,14 +45,18 @@ const phoneOnlyVendorLogin = async ({ User, body = {} }) => {
         throw err;
       }
     }
+    // An unverified phone login must not squat someone else's email either.
+    if (email && await User.findOne({ email })) {
+      throw Object.assign(new Error('Email already registered'), { status: 409 });
+    }
     user = await User.create({
-      name: body.name || body.storeName || 'Jeien Vendor',
-      email: body.email || null,
+      name: name || storeName || 'Jeien Vendor',
+      email,
       password: null,
       phone,
       role: 'vendor',
-      storeName: body.storeName || body.name || 'My Store',
-      storeDescription: body.storeDescription || '',
+      storeName: storeName || name || 'My Store',
+      storeDescription: clean(body.storeDescription, 2000) || '',
       // Unverified phone: never auto-approve, whatever the setting says.
       vendorStatus: 'pending',
       isVerified: false,
@@ -54,8 +66,8 @@ const phoneOnlyVendorLogin = async ({ User, body = {} }) => {
 
   // Only fill blanks; never let an unverified caller rewrite a profile.
   let changed = false;
-  if (!user.storeName && body.storeName) { user.storeName = body.storeName; changed = true; }
-  if ((!user.name || user.name === 'Jeien Vendor') && body.name) { user.name = body.name; changed = true; }
+  if (!user.storeName && storeName) { user.storeName = storeName; changed = true; }
+  if ((!user.name || user.name === 'Jeien Vendor') && name) { user.name = name; changed = true; }
   if (changed && User.save) user = await User.save(user);
   return { user, created: false };
 };
@@ -68,16 +80,21 @@ const buildQuickProduct = ({ body = {}, files = [], vendorId }) => {
   const imageUrls = body.imageUrls
     ? (Array.isArray(body.imageUrls) ? body.imageUrls : String(body.imageUrls).split(','))
     : [];
-  const allImages = [...images, ...imageUrls.map((x) => String(x).trim()).filter(Boolean)];
-  if (!body.name || !body.description) throw Object.assign(new Error('Product name and description required'), { status: 400 });
-  if (!(Number(body.price) > 0)) throw Object.assign(new Error('Enter a valid price in KSh'), { status: 400 });
+  const allImages = [...images, ...imageUrls.map((x) => String(x).trim()).filter(Boolean)].slice(0, 10);
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  if (!name || !description) throw Object.assign(new Error('Product name and description required'), { status: 400 });
+  const price = Number(body.price);
+  if (!Number.isFinite(price) || price <= 0 || price > 100000000) throw Object.assign(new Error('Enter a valid price in KSh'), { status: 400 });
   if (!allImages.length) throw Object.assign(new Error('Add at least one product photo'), { status: 400 });
+  const stock = body.stock === undefined || body.stock === '' ? 1 : Number(body.stock);
+  if (!Number.isInteger(stock) || stock < 0 || stock > 1000000) throw Object.assign(new Error('Enter a valid stock quantity'), { status: 400 });
   return {
-    name: String(body.name).trim(),
-    price: Number(body.price),
-    description: String(body.description).trim(),
-    category: body.category || 'General',
-    stock: Number(body.stock) || 1,
+    name: name.slice(0, 255),
+    price: Math.round(price * 100) / 100,
+    description: description.slice(0, 5000),
+    category: (typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'General').slice(0, 255),
+    stock,
     images: allImages,
     vendor: vendorId,
     isApproved: false,

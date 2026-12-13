@@ -1,5 +1,7 @@
 const PDFDocument = require('pdfkit');
 
+const invoicePaymentStatus = (order) => (order && (order.isPaid || order.paymentStatus === 'PAID' || order.invoiceStatus === 'PAID')) ? 'PAID' : 'PENDING';
+
 const generateInvoice = (order, res) => {
     const doc = new PDFDocument({ margin: 50 });
 
@@ -14,7 +16,6 @@ const generateInvoice = (order, res) => {
 
     // Header
     doc
-        .image('backend/src/logo.png', 50, 45, { width: 50 }) // Placeholder path
         .fillColor('#444444')
         .fontSize(20)
         .text('Jeien Agencies', 110, 57)
@@ -29,8 +30,9 @@ const generateInvoice = (order, res) => {
         .fontSize(10)
         .text(`Invoice Number: ${order._id}`, 50, 200)
         .text(`Invoice Date: ${new Date().toLocaleDateString()}`, 50, 215)
-        .text(`Balance Due: 0.00`, 50, 230)
-        .text(`Payment Method: ${order.paymentMethod}`, 50, 245)
+        .text(`Payment Status: ${invoicePaymentStatus(order)}`, 50, 230)
+        .text(`Balance Due: ${invoicePaymentStatus(order) === 'PAID' ? '0.00' : Number(order.totalPrice || 0).toFixed(2)}`, 50, 245)
+        .text(`Payment Method: ${order.paymentMethod || 'M-Pesa'}`, 50, 260)
         .moveDown();
 
     // Table Header
@@ -53,13 +55,13 @@ const generateInvoice = (order, res) => {
     // Items
     let i = 0;
     doc.font('Helvetica');
-    for (const item of order.orderItems) {
+    for (const item of order.orderItems || []) {
         const y = tableTop + 30 + (i * 30);
         doc
             .text(item.name, 50, y)
-            .text(item.quantity, 300, y)
-            .text(item.price, 350, y)
-            .text(item.price * item.quantity, 450, y);
+            .text(String(item.quantity), 300, y)
+            .text(Number(item.price || 0).toFixed(2), 350, y)
+            .text((Number(item.price || 0) * Number(item.quantity || 0)).toFixed(2), 450, y);
         i++;
     }
 
@@ -67,9 +69,10 @@ const generateInvoice = (order, res) => {
     const subtotalPosition = tableTop + (i + 1) * 30;
     doc.font('Helvetica-Bold');
     doc.text('Total:', 350, subtotalPosition);
-    doc.text(order.totalPrice, 450, subtotalPosition);
+    doc.text(Number(order.totalPrice || 0).toFixed(2), 450, subtotalPosition);
 
     doc.end();
 };
 
+generateInvoice.invoicePaymentStatus = invoicePaymentStatus;
 module.exports = generateInvoice;

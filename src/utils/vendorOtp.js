@@ -1,7 +1,9 @@
 const crypto = require('crypto');
 const normalizePhone = (input='') => {
-  let d=String(input).replace(/\D/g,'');
-  if(d.startsWith('0')) d='254'+d.slice(1);
+  let d=String(input ?? '').replace(/\D/g,'');
+  // Accept 0712…, 0112…, 0101…, bare 712…/112…, 254712… and 2540712…
+  if(/^[17]\d{8}$/.test(d)) d='254'+d;
+  else if(d.startsWith('0')) d='254'+d.slice(1);
   if(d.startsWith('2540')) d='254'+d.slice(4);
   return /^254[17]\d{8}$/.test(d) ? '+'+d : null;
 };

@@ -34,6 +34,23 @@ const protect = async (req, res, next) => {
     }
 };
 
+// Attach req.user when a valid token is present; anonymous/invalid tokens
+// continue as guests (used on public product pages so owners/admins can
+// preview a pending product while the public cannot see it).
+const optionalProtect = async (req, res, next) => {
+    try {
+        const header = req.headers.authorization;
+        if (header && header.startsWith('Bearer')) {
+            const token = header.split(' ')[1];
+            if (token && token !== 'undefined' && token !== 'null') {
+                const decoded = jwt.verify(token, process.env.JWT_SECRET);
+                req.user = await User.findById(decoded.id) || undefined;
+            }
+        }
+    } catch (_) { req.user = undefined; }
+    return next();
+};
+
 const admin = (req, res, next) => {
     if (req.user && req.user.role === 'admin') {
         next();
@@ -50,4 +67,4 @@ const vendor = (req, res, next) => {
     }
 };
 
-module.exports = { protect, admin, vendor };
+module.exports = { protect, optionalProtect, admin, vendor };

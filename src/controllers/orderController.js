@@ -7,48 +7,97 @@ const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliat
 // @desc    Create new order
 // @route   POST /api/orders
 // @access  Private
+// Prices/totals are computed from the DB, never trusted from the client:
+// a tampered itemsPrice/totalPrice/price in the request is ignored.
 const addOrderItems = async (req, res) => {
     try {
-        const {
-            orderItems,
-            shippingAddress,
-            paymentMethod,
-            itemsPrice,
-            taxPrice,
-            shippingPrice,
-            totalPrice,
-        } = req.body;
+        const { orderItems, shippingAddress, paymentMethod, couponCode } = req.body;
+        const shippingPrice = req.body.shippingPrice === undefined ? 0 : Number(req.body.shippingPrice);
+        const taxPrice = req.body.taxPrice === undefined ? 0 : Number(req.body.taxPrice);
 
-        if (!orderItems || orderItems.length === 0) {
+        if (!Array.isArray(orderItems) || orderItems.length === 0) {
             return res.status(400).json({ message: 'No order items' });
         }
+        if (!Number.isFinite(shippingPrice) || shippingPrice < 0 || !Number.isFinite(taxPrice) || taxPrice < 0) {
+            return res.status(400).json({ message: 'Invalid shipping/tax amount' });
+        }
+        if (shippingAddress !== undefined && (typeof shippingAddress !== 'object' || shippingAddress === null || Array.isArray(shippingAddress))) {
+            return res.status(400).json({ message: 'Invalid shipping address' });
+        }
 
-        // Populate each item's vendor from the product in DB
-        const enrichedItems = await Promise.all(
-            orderItems.map(async (item) => {
-                const product = await Product.findById(item.product);
-                if (!product) throw new Error(`Product ${item.product} not found`);
-                if (!product.vendor) throw new Error(`Product ${item.product} has no vendor assigned`);
-                return {
-                    product: product._id,
-                    name: item.name || product.name,
-                    quantity: item.quantity,
-                    price: item.price || product.price,
-                    image: item.image || '',
-                    vendor: product.vendor._id || product.vendor,
-                    status: 'pending',
-                };
-            })
-        );
+        // Aggregate duplicate lines so stock cannot be bypassed by splitting.
+        const qtyByProduct = new Map();
+        for (const item of orderItems) {
+            const quantity = Number(item?.quantity);
+            if (!item?.product || !Number.isInteger(quantity) || quantity <= 0) {
+                return res.status(400).json({ message: 'Each item needs a product and a whole-number quantity above zero' });
+            }
+            qtyByProduct.set(String(item.product), (qtyByProduct.get(String(item.product)) || 0) + quantity);
+        }
+
+        const enrichedItems = [];
+        let itemsPrice = 0;
+        for (const [productId, quantity] of qtyByProduct) {
+            const product = await Product.findById(productId);
+            if (!product) return res.status(400).json({ message: `Product ${productId} not found` });
+            if (!(product.isApproved && product.isActive)) {
+                return res.status(400).json({ message: `${product.name} is not available for purchase` });
+            }
+            const vendorId = product.vendor?._id || product.vendor;
+            if (!vendorId) return res.status(400).json({ message: `Product ${productId} has no vendor assigned` });
+            if (Number(product.stock) < quantity) {
+                return res.status(400).json({ message: `Only ${product.stock} of ${product.name} left in stock` });
+            }
+            // Wholesale tier is also server-derived.
+            const useWholesale = ['wholesale', 'both'].includes(product.salesType)
+                && Number(product.wholesalePrice) > 0
+                && quantity >= (Number(product.wholesaleMinQty) || 5);
+            const price = useWholesale ? Number(product.wholesalePrice) : Number(product.price);
+            itemsPrice += price * quantity;
+            enrichedItems.push({
+                product: product._id,
+                name: product.name,
+                quantity,
+                price,
+                image: Array.isArray(product.images) ? (product.images[0] || '') : '',
+                vendor: vendorId,
+                status: 'pending',
+            });
+        }
+
+        // Coupons are validated server-side; an unknown/expired code is an
+        // error rather than a silent full-price (or free) order.
+        let discount = 0;
+        if (couponCode) {
+            const setting = await Setting.findOne({ key: `coupon_${String(couponCode).trim().toUpperCase()}` });
+            const coupon = setting ? (typeof setting.value === 'string' ? JSON.parse(setting.value) : setting.value) : null;
+            if (!coupon || coupon.isActive === false) return res.status(400).json({ message: 'Invalid coupon code' });
+            if (coupon.expiresAt && new Date(coupon.expiresAt) < new Date()) return res.status(400).json({ message: 'Coupon has expired' });
+            if (coupon.minOrder && itemsPrice < Number(coupon.minOrder)) return res.status(400).json({ message: 'Order is below the coupon minimum' });
+            discount = coupon.discountType === 'percentage'
+                ? itemsPrice * (Number(coupon.discountValue) || 0) / 100
+                : (Number(coupon.discountValue) || 0);
+            discount = Math.min(Math.max(discount, 0), itemsPrice);
+        }
+
+        // A configured flat-rate shipping fee is a floor the client cannot
+        // undercut by sending shippingPrice: 0.
+        const flatRateSetting = await Setting.findOne({ key: 'flat_rate_shipping_fee' }).catch(() => null);
+        const flatRate = flatRateSetting ? Number(flatRateSetting.value) : 0;
+        const effectiveShipping = Number.isFinite(flatRate) && flatRate > shippingPrice ? flatRate : shippingPrice;
+
+        const round2 = (n) => Math.round(n * 100) / 100;
+        const totalPrice = round2(Math.max(0, itemsPrice - discount) + effectiveShipping + taxPrice);
 
         const createdOrder = await Order.create({
             orderItems: enrichedItems,
             user: req.user._id,
-            shippingAddress,
-            paymentMethod,
-            itemsPrice,
+            shippingAddress: shippingAddress || {},
+            paymentMethod: typeof paymentMethod === 'string' && paymentMethod.trim() ? paymentMethod.trim().slice(0, 50) : 'M-Pesa',
+            itemsPrice: round2(itemsPrice),
             taxPrice,
-            shippingPrice,
+            shippingPrice: effectiveShipping,
+            discount: round2(discount),
             totalPrice,
         });
 
@@ -85,25 +134,27 @@ const getOrderById = async (req, res) => {
     }
 };
 
-// @desc    Update order to paid
+// @desc    Update order to paid (manual, admin only — route also enforces)
 // @route   PUT /api/orders/:id/pay
-// @access  Private
+// @access  Private/Admin
 const updateOrderToPaid = async (req, res) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Only an admin can mark an order paid manually' });
     const order = await Order.findById(req.params.id);
 
     if (order) {
-        order.isPaid = true;
-        order.paidAt = new Date();
-        order.paymentResult = {
-            id: req.body.id,
-            status: req.body.status,
-            update_time: req.body.update_time,
-            email_address: req.body.email_address,
-        };
-        order.status = 'paid';
-
+        if (!order.isPaid) {
+            order.isPaid = true;
+            order.paidAt = new Date().toISOString();
+            order.paymentResult = {
+                id: req.body.id,
+                status: req.body.status || 'completed',
+                update_time: req.body.update_time || new Date().toISOString(),
+                email_address: req.body.email_address,
+            };
+            if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
+        }
         const updatedOrder = await Order.save(order);
-        res.json(updatedOrder);
+        res.json({ ...updatedOrder, paymentStatus: 'PAID', invoiceStatus: 'PAID' });
     } else {
         res.status(404).json({ message: 'Order not found' });
     }
@@ -116,6 +167,10 @@ const updateOrderToDelivered = async (req, res) => {
     const order = await Order.findById(req.params.id);
 
     if (order) {
+        if (!order.isPaid) return res.status(400).json({ message: 'Order has not been paid' });
+        if (['completed', 'cancelled', 'Cancelled'].includes(order.status)) {
+            return res.status(400).json({ message: `Order is already ${order.status}` });
+        }
         order.status = 'delivered';
         const updatedOrder = await Order.save(order);
         res.json(updatedOrder);
@@ -136,6 +191,11 @@ const updateOrderToCompleted = async (req, res) => {
             return res.status(401).json({ message: 'Not authorized' });
         }
 
+        if (!order.isPaid) return res.status(400).json({ message: 'Order has not been paid' });
+        if (order.status === 'completed') return res.json(order); // idempotent: no duplicate payouts
+        if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
+            return res.status(400).json({ message: `Order is ${order.status}` });
+        }
         order.status = 'completed';
 
         // Calculate Commission and Create Payouts per vendor
@@ -146,10 +206,11 @@ const updateOrderToCompleted = async (req, res) => {
             vendorMap[vendorId] = (vendorMap[vendorId] || 0) + itemTotal;
         });
 
-        for (const vendorId of Object.keys(vendorMap)) {
+        for (const vendorId of Object.keys(vendorMap).filter((id) => id && id !== 'undefined' && id !== 'null')) {
             const totalAmount = vendorMap[vendorId];
             const commissionRateSetting = await Setting.findOne({ key: 'default_commission_rate' });
-            const commissionRate = commissionRateSetting ? Number(commissionRateSetting.value) / 100 : 0.07;
+            const rawRate = commissionRateSetting ? Number(commissionRateSetting.value) : 7;
+            const commissionRate = (Number.isFinite(rawRate) && rawRate >= 0 && rawRate <= 100 ? rawRate : 7) / 100;
             const commission = totalAmount * commissionRate;
             const payoutAmount = totalAmount - commission;
 
@@ -225,6 +286,8 @@ const updateOrderItemStatus = async (req, res) => {
             return res.status(401).json({ message: 'Not authorized' });
         }
 
+        const allowed = ['pending', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded'];
+        if (!allowed.includes(req.body.status)) return res.status(400).json({ message: 'Invalid item status' });
         await Order.updateItemStatus(req.params.id, req.params.itemId, req.body.status);
         const updated = await Order.findById(req.params.id);
         res.json(updated);

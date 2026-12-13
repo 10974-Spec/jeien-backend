@@ -91,8 +91,13 @@ const createReconciler = (deps) => {
             const payments = await deps.Payment.findByOrder(order._id);
             if (!payments || payments.length === 0) return order;
 
+            // A completed payment for less than the order total (e.g. an old
+            // client-priced STK push) must not settle the invoice.
+            const coversTotal = (p) => !(Number(order.totalPrice) > 0 && Number(p.amount) > 0)
+                || Number(p.amount) + 0.01 >= Number(order.totalPrice);
+
             // Layer 1: payment completed, order never flipped.
-            const completed = payments.find((p) => p.status === 'completed');
+            const completed = payments.find((p) => p.status === 'completed' && coversTotal(p));
             if (completed) {
                 return await markOrderPaid(
                     order,
@@ -102,7 +107,7 @@ const createReconciler = (deps) => {
             }
 
             // Layer 2: payment still pending — ask Safaricom.
-            const pending = payments.find((p) => p.status === 'pending' && p.checkoutRequestID);
+            const pending = payments.find((p) => p.status === 'pending' && p.checkoutRequestID && coversTotal(p));
             if (!pending) return order;
             const ageMs = deps.now() - new Date(pending.createdAt).getTime();
             if (isNaN(ageMs) || ageMs < MIN_PAYMENT_AGE_MS || ageMs > MAX_PAYMENT_AGE_MS) return order;
