@@ -12,6 +12,7 @@ const {
     publicOrder, buyerPhone, buyerName, buyerEmail,
     buildManualContact, sellerContactsFromOrder,
 } = require('../utils/guestCheckout');
+const { parseBuyerAgreement } = require('../utils/agreements');
 
 // No SMS/email is available yet: every buyer-facing order response carries
 // seller contact + manual instructions instead. Settings lookup is
@@ -76,6 +77,8 @@ const canAccessOrder = (req, order, { vendorItems = false } = {}) => {
 const addOrderItems = async (req, res) => {
     try {
         const { orderItems, shippingAddress, paymentMethod, couponCode } = req.body;
+        // Buyer agreement: after cart, before payment — no order/payment without it.
+        const buyerAgreement = parseBuyerAgreement(req.body);
         const shippingPrice = req.body.shippingPrice === undefined ? 0 : Number(req.body.shippingPrice);
         const taxPrice = req.body.taxPrice === undefined ? 0 : Number(req.body.taxPrice);
 
@@ -197,6 +200,8 @@ const addOrderItems = async (req, res) => {
             shippingPrice: effectiveShipping,
             discount: round2(discount),
             totalPrice,
+            buyerAgreementVersion: buyerAgreement.version,
+            buyerAgreementAcceptedAt: buyerAgreement.acceptedAt,
         });
 
         const buyerSmsPhone = isGuest ? guest.phone : accountPhone;

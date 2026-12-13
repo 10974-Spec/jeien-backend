@@ -19,7 +19,7 @@ const makeUserModel = (seed = []) => {
   const User = makeUserModel();
 
   // Create: phone only, no password/OTP, pending + unverified
-  let r = await phoneOnlyVendorLogin({ User, body: { phone: '0712345678', name: 'Amina', storeName: 'Amina Shop' } });
+  let r = await phoneOnlyVendorLogin({ User, body: { phone: '0712345678', name: 'Amina', storeName: 'Amina Shop', vendorAgreementAccepted:true, vendorAgreementTicks:[true,true,true,true,true,true] } });
   assert.strictEqual(r.created, true);
   assert.strictEqual(r.user.phone, '+254712345678');
   assert.strictEqual(r.user.role, 'vendor');
