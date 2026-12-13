@@ -19,17 +19,36 @@ const notify = (type, title, message, data = {}) =>
 // @access  Public
 const registerUser = async (req, res) => {
     try {
-        const { name, email, password, phone, role, storeName, idNumber, storeDescription } = req.body;
+        const { name, password, phone, role, storeName, idNumber, storeDescription } = req.body;
+        const email = typeof req.body.email === 'string' && req.body.email.trim()
+            ? req.body.email.trim().toLowerCase() : null;
+        // Public registration can never mint an admin (or any other role).
         const userRole = role || 'user';
-
-        if (userRole !== 'user') {
-            if (!phone && !(email && password)) return res.status(400).json({ message: 'Phone number is required for vendors (password no longer required)' });
-            const userExists = email ? await User.findOne({ email }) : await User.findOne({ phone: normalizePhone(phone)||phone, role:'vendor' });
-            if (userExists) return res.status(400).json({ message: 'User already exists with this email' });
-        } else {
-            if (!phone) return res.status(400).json({ message: 'Phone number is required for buyers' });
-            const userExists = await User.findOne({ phone });
-            if (userExists) return res.status(400).json({ message: 'User already exists with this phone number' });
+        if (!['user', 'vendor'].includes(userRole)) {
+            return res.status(400).json({ message: 'Invalid role' });
+        }
+        if (!name || !String(name).trim()) return res.status(400).json({ message: 'Name is required' });
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ message: 'Enter a valid email address' });
+        }
+        const normalizedPhone = phone ? normalizePhone(phone) : null;
+        if (phone && !normalizedPhone) return res.status(400).json({ message: 'Enter a valid Kenyan phone number e.g. 0712345678' });
+        if (userRole === 'user' && !normalizedPhone) {
+            return res.status(400).json({ message: 'Phone number is required for buyers' });
+        }
+        if (userRole === 'vendor' && !normalizedPhone && !(email && password)) {
+            return res.status(400).json({ message: 'Phone number is required for vendors (password no longer required)' });
+        }
+        // One phone = one account, across roles and number formats.
+        if (normalizedPhone) {
+            for (const variant of [normalizedPhone, normalizedPhone.replace('+', ''), '0' + normalizedPhone.slice(4)]) {
+                if (await User.findOne({ phone: variant })) {
+                    return res.status(400).json({ message: 'User already exists with this phone number' });
+                }
+            }
+        }
+        if (email && await User.findOne({ email })) {
+            return res.status(400).json({ message: 'User already exists with this email' });
         }
 
         let hashedPassword;
@@ -47,7 +66,7 @@ const registerUser = async (req, res) => {
         }
 
         const user = await User.create({
-            name, email: email || null, password: hashedPassword, phone,
+            name: String(name).trim(), email, password: hashedPassword, phone: normalizedPhone,
             role: userRole, storeName, idNumber, storeDescription,
             vendorStatus: userRole === 'vendor' ? initialVendorStatus : 'pending'
         });
@@ -57,7 +76,7 @@ const registerUser = async (req, res) => {
             notify(
                 isVendor ? 'new_vendor' : 'new_user',
                 isVendor ? `New Vendor: ${name}` : `New User: ${name}`,
-                `${email || phone} just registered as a ${user.role}.`,
+                `${email || normalizedPhone} just registered as a ${user.role}.`,
                 { userId: user._id }
             );
 
@@ -79,20 +98,29 @@ const registerUser = async (req, res) => {
 // @access  Public
 const loginUser = async (req, res) => {
     try {
-        const { email, password, phone } = req.body;
-        const ipAddress = req.ip || req.connection.remoteAddress || '0.0.0.0';
+        const { password, phone } = req.body;
+        const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : null;
+        const ipAddress = req.ip || req.connection?.remoteAddress || '0.0.0.0';
         const deviceInfo = req.headers['user-agent'] || 'Unknown Device';
         let user;
 
         if (phone) {
-            user = await User.findOne({ phone, role: 'user' });
+            const normalizedPhone = normalizePhone(phone);
+            if (normalizedPhone) {
+                for (const variant of [normalizedPhone, normalizedPhone.replace('+', ''), '0' + normalizedPhone.slice(4)]) {
+                    user = await User.findOne({ phone: variant, role: 'user' });
+                    if (user) break;
+                }
+            }
             if (!user) {
-                await ActionLog.create({ emailAttempted: phone, action: 'login_failed', status: 'failed', ipAddress, deviceInfo, failureReason: 'Invalid phone number' }).catch(() => { });
+                await ActionLog.create({ emailAttempted: String(phone), action: 'login_failed', status: 'failed', ipAddress, deviceInfo, failureReason: 'Invalid phone number' }).catch(() => { });
                 return res.status(401).json({ message: 'Invalid phone number' });
             }
         } else if (email && password) {
             user = await User.findOne({ email });
-            if (!user || !(await bcrypt.compare(password, user.password))) {
+            // Phone-only accounts have no password hash; that is a failed
+            // login (401), not a server error from bcrypt.compare(null).
+            if (!user || !user.password || !(await bcrypt.compare(password, user.password))) {
                 await ActionLog.create({ emailAttempted: email, action: 'login_failed', status: 'failed', ipAddress, deviceInfo, failureReason: 'Invalid credentials' }).catch(() => { });
                 return res.status(401).json({ message: 'Invalid email or password' });
             }
@@ -142,7 +170,17 @@ const updateProfile = async (req, res) => {
 
         const { name, phone, storeName, storeDescription, profileImage } = req.body;
         if (name !== undefined) user.name = name;
-        if (phone !== undefined) user.phone = phone;
+        if (phone !== undefined) {
+            const normalizedPhone = normalizePhone(phone);
+            if (!normalizedPhone) return res.status(400).json({ message: 'Enter a valid Kenyan phone number e.g. 0712345678' });
+            for (const variant of [normalizedPhone, normalizedPhone.replace('+', ''), '0' + normalizedPhone.slice(4)]) {
+                const other = await User.findOne({ phone: variant });
+                if (other && String(other._id) !== String(user._id)) {
+                    return res.status(409).json({ message: 'Phone already registered to another account' });
+                }
+            }
+            user.phone = normalizedPhone;
+        }
         if (storeName !== undefined) user.storeName = storeName;
         if (storeDescription !== undefined) user.storeDescription = storeDescription;
         if (profileImage !== undefined) user.profileImage = profileImage;
@@ -246,7 +284,13 @@ const verifyVendorOtp=async(req,res)=>{try{
  if(!verifyOtpHash(phone,code,rec.code_hash)){await pool.query('UPDATE vendor_otps SET attempts=attempts+1 WHERE phone=$1',[phone]);return res.status(401).json({message:'Wrong code'});}
  await pool.query('DELETE FROM vendor_otps WHERE phone=$1',[phone]);
  let user=await User.findOne({phone,role:'vendor'})||await User.findOne({phone:phone.replace('+',''),role:'vendor'})||await User.findOne({phone:'0'+phone.slice(4),role:'vendor'});
- if(user && user.role!=='vendor') return res.status(409).json({message:'Phone already registered as buyer/admin'});
+ if(!user){ // buyer/admin number must not gain a second vendor account
+   for(const variant of [phone,phone.replace('+',''),'0'+phone.slice(4)]){
+     const other=await User.findOne({phone:variant});
+     if(other && other.role!=='vendor') return res.status(409).json({message:'Phone already registered as buyer/admin'});
+   }
+   if(req.body.email && await User.findOne({email:String(req.body.email).trim().toLowerCase()})) return res.status(409).json({message:'Email already registered'});
+ }
  if(!user){
    const auto=await Setting.findOne({key:'auto_approve_vendors'}).catch(()=>null);
    user=await User.create({name:req.body.name||req.body.storeName||'Jeien Vendor',email:req.body.email||null,password:null,phone,role:'vendor',storeName:req.body.storeName||req.body.name||'My Store',storeDescription:req.body.storeDescription||'',vendorStatus:auto&&auto.value===true?'approved':'pending',isVerified:true});

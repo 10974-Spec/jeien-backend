@@ -17,7 +17,8 @@ router.route('/').post(protect, addOrderItems).get(protect, admin, getOrders);
 router.route('/myorders').get(protect, getMyOrders);
 router.route('/vendor').get(protect, vendor, getVendorOrders);
 router.route('/:id').get(protect, getOrderById);
-router.route('/:id/pay').put(protect, updateOrderToPaid);
+// Manual mark-paid is admin-only; buyers pay via M-Pesa callback/reconciliation.
+router.route('/:id/pay').put(protect, admin, updateOrderToPaid);
 router.route('/:id/deliver').put(protect, admin, updateOrderToDelivered);
 router.route('/:id/complete').put(protect, updateOrderToCompleted);
 router.route('/:id/items/:itemId/status').put(protect, vendor, updateOrderItemStatus);

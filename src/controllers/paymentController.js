@@ -3,6 +3,7 @@ const getMpesaToken = require('../utils/mpesaToken');
 const sendSMS = require('../utils/sms');
 const Payment = require('../models/Payment');
 const Order = require('../models/Order');
+const { normalizePhone } = require('../utils/vendorOtp');
 
 // M-Pesa sends TransactionDate as YYYYMMDDHHmmss in East Africa Time
 // (e.g. 20261210192942). payments.transaction_date is TIMESTAMPTZ, and
@@ -25,11 +26,30 @@ const parseMpesaTransactionDate = (value) => {
 // @route   POST /api/payments/stkpush
 // @access  Private
 const initiateStkPush = async (req, res) => {
-    const { amount, phoneNumber, orderId } = req.body;
+    const { phoneNumber, orderId } = req.body;
 
-    if (!amount || !phoneNumber || !orderId) {
+    if (!phoneNumber || !orderId) {
         return res.status(400).json({ message: 'Missing required fields' });
     }
+    const normalizedPhone = normalizePhone(phoneNumber);
+    if (!normalizedPhone) return res.status(400).json({ message: 'Enter a valid Kenyan phone number e.g. 0712345678' });
+    const darajaPhone = normalizedPhone.replace('+', '');
+
+    // The amount is the order's server-side total and only the buyer (or an
+    // admin) may pay it: a client-supplied amount must never let a KSh 1
+    // STK push settle a full-price order via the callback.
+    const order = await Order.findById(orderId).catch(() => null);
+    if (!order) return res.status(404).json({ message: 'Order not found' });
+    const ownerId = order.user?._id?.toString() || order.user?.toString();
+    if (ownerId !== req.user._id.toString() && req.user.role !== 'admin') {
+        return res.status(403).json({ message: 'Not authorized to pay for this order' });
+    }
+    if (order.isPaid) return res.status(400).json({ message: 'Order is already paid' });
+    if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
+        return res.status(400).json({ message: `Order is ${order.status}` });
+    }
+    const amount = Math.ceil(Number(order.totalPrice));
+    if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ message: 'Order total is not payable' });
 
     try {
         const token = await getMpesaToken();
@@ -64,10 +84,10 @@ const initiateStkPush = async (req, res) => {
             Password: password,
             Timestamp: timestamp,
             TransactionType: 'CustomerPayBillOnline',
-            Amount: Math.floor(amount), // Ensure integer
-            PartyA: phoneNumber,
+            Amount: amount, // Whole KSh, rounded up so the order is never underpaid
+            PartyA: darajaPhone,
             PartyB: shortCode,
-            PhoneNumber: phoneNumber,
+            PhoneNumber: darajaPhone,
             CallBackURL: callbackUrl,
             AccountReference: `Order ${orderId}`,
             TransactionDesc: 'Payment for Order',
@@ -84,7 +104,7 @@ const initiateStkPush = async (req, res) => {
             order: orderId,
             user: req.user._id,
             amount: amount,
-            phoneNumber: phoneNumber,
+            phoneNumber: darajaPhone,
             checkoutRequestID: response.data.CheckoutRequestID,
             merchantRequestID: response.data.MerchantRequestID,
             status: 'pending'
@@ -107,7 +127,7 @@ const initiateStkPush = async (req, res) => {
                                         Item: [
                                             { Name: 'Amount', Value: amount },
                                             { Name: 'MpesaReceiptNumber', Value: 'MOCK' + Math.floor(Math.random() * 1000000) },
-                                            { Name: 'PhoneNumber', Value: phoneNumber }
+                                            { Name: 'PhoneNumber', Value: darajaPhone }
                                         ]
                                     }
                                 }
@@ -159,7 +179,9 @@ const mpesaCallback = async (req, res) => {
             if (existingOrder && !existingOrder.isPaid) {
                 existingOrder.isPaid = true;
                 existingOrder.paidAt = existingOrder.paidAt || new Date().toISOString();
-                existingOrder.status = 'paid';
+                if (!existingOrder.status || String(existingOrder.status).toLowerCase() === 'pending') existingOrder.status = 'paid';
+                existingOrder.paymentStatus = 'PAID';
+                existingOrder.invoiceStatus = 'PAID';
                 await Order.save(existingOrder);
                 console.log(`[M-Pesa] Reconciled order ${existingOrder._id} to PAID on duplicate callback`);
             }
@@ -175,6 +197,17 @@ const mpesaCallback = async (req, res) => {
             const mpesaReceiptItem = metadataItems.find(item => item.Name === 'MpesaReceiptNumber');
             const phoneItem = metadataItems.find(item => item.Name === 'PhoneNumber');
             const dateItem = metadataItems.find(item => item.Name === 'TransactionDate');
+
+            // Underpayment must not settle the order. (Missing metadata is
+            // still accepted, as before: Daraja only calls back on success
+            // for the amount we requested, which is now server-derived.)
+            const paidAmount = amountItem ? Number(amountItem.Value) : null;
+            if (paidAmount !== null && Number.isFinite(paidAmount) && paidAmount + 0.01 < Number(payment.amount)) {
+                console.error(`[M-Pesa] Amount mismatch for ${CheckoutRequestID}: paid ${paidAmount}, expected ${payment.amount}`);
+                payment.resultDesc = `Amount mismatch: paid ${paidAmount}, expected ${payment.amount}`;
+                await Payment.save(payment);
+                return res.json({ result: 'amount_mismatch' });
+            }
 
             payment.status = 'completed';
             payment.mpesaReceiptNumber = mpesaReceiptItem?.Value;
@@ -193,7 +226,9 @@ const mpesaCallback = async (req, res) => {
                     update_time: new Date().toISOString(),
                     email_address: order.user?.email || '', // simplified
                 };
-                order.status = 'paid';
+                if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
+                order.paymentStatus = 'PAID';
+                order.invoiceStatus = 'PAID';
                 await Order.save(order);
                 console.log(`[M-Pesa] Order ${order._id} marked PAID (receipt ${mpesaReceiptItem?.Value || 'n/a'})`);
 

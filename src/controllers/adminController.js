@@ -5,6 +5,8 @@ const Setting = require('../models/Setting');
 const Message = require('../models/Message');
 const Product = require('../models/Product');
 const sendSMS = require('../utils/sms');
+const { reconcileOrders } = require('../utils/paymentReconciliation');
+const stripPassword = (u) => { if (!u) return u; const { password, passwordResetToken, ...rest } = u; return rest; };
 
 // ─── USER MANAGEMENT ──────────────────────────────────────────────────────────
 
@@ -25,12 +27,16 @@ const deleteUser = async (req, res) => {
 
 const createAdminUser = async (req, res) => {
     try {
-        const { name, email, password, role, phone, storeName } = req.body;
+        const { name, password, role, phone, storeName } = req.body;
+        const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : null;
+        if (!name || !email) return res.status(400).json({ message: 'Name and email are required' });
+        if (role && !['user', 'vendor', 'admin'].includes(role)) return res.status(400).json({ message: 'Invalid role' });
+        if (!password || String(password).length < 8) return res.status(400).json({ message: 'Set a password of at least 8 characters' });
         const userExists = await User.findOne({ email });
         if (userExists) return res.status(400).json({ message: 'User already exists' });
 
         const bcrypt = require('bcryptjs');
-        const hashedPassword = await bcrypt.hash(password || 'password123', 10);
+        const hashedPassword = await bcrypt.hash(password, 10);
 
         const user = await User.create({
             name, email,
@@ -40,7 +46,7 @@ const createAdminUser = async (req, res) => {
             storeName: role === 'vendor' ? storeName : undefined,
             vendorStatus: role === 'vendor' ? 'approved' : 'pending'
         });
-        res.status(201).json(user);
+        res.status(201).json(stripPassword(user));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -57,10 +63,14 @@ const updateVendorStatus = async (req, res) => {
     try {
         const user = await User.findById(req.params.id);
         if (!user || user.role !== 'vendor') return res.status(404).json({ message: 'Vendor not found' });
-        user.vendorStatus = req.body.status || 'approved';
+        const status = req.body.status || 'approved';
+        if (!['pending', 'approved', 'rejected', 'suspended'].includes(status)) {
+            return res.status(400).json({ message: 'Invalid vendor status' });
+        }
+        user.vendorStatus = status;
         user.isVerified = user.vendorStatus === 'approved';
         const updated = await User.save(user);
-        res.json(updated);
+        res.json(stripPassword(updated));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -77,7 +87,7 @@ const approveProduct = async (req, res) => {
     try {
         const product = await Product.findById(req.params.id);
         if (!product) return res.status(404).json({ message: 'Product not found' });
-        product.isApproved = req.body.isApproved !== undefined ? req.body.isApproved : true;
+        product.isApproved = req.body.isApproved === undefined ? true : (req.body.isApproved === true || req.body.isApproved === 'true');
         product.isActive = product.isApproved;
         const updated = await Product.save(product);
         res.json(updated);
@@ -106,6 +116,7 @@ const toggleFeaturedProduct = async (req, res) => {
 const getAllOrders = async (req, res) => {
     try {
         const orders = await Order.find({});
+        await reconcileOrders(orders);
         res.json(orders);
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
@@ -156,9 +167,12 @@ const cancelOrder = async (req, res) => {
 const updateOrderStatus = async (req, res) => {
     try {
         const { status } = req.body;
+        const allowed = ['pending', 'paid', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded'];
+        if (!allowed.includes(status)) return res.status(400).json({ message: 'Invalid order status' });
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ message: 'Order not found' });
         order.status = status;
+        if (status === 'paid' && !order.isPaid) { order.isPaid = true; order.paidAt = new Date().toISOString(); }
         const updated = await Order.save(order);
         res.json(updated);
     } catch (e) { res.status(500).json({ message: e.message }); }
@@ -319,8 +333,14 @@ const updateUser = async (req, res) => {
         user.name = req.body.name || user.name;
         user.email = req.body.email || user.email;
         if (req.body.phone) user.phone = req.body.phone;
-        if (req.body.role && req.user.role === 'admin') user.role = req.body.role;
-        if (req.body.vendorStatus) user.vendorStatus = req.body.vendorStatus;
+        if (req.body.role && req.user.role === 'admin') {
+            if (!['user', 'vendor', 'admin'].includes(req.body.role)) return res.status(400).json({ message: 'Invalid role' });
+            user.role = req.body.role;
+        }
+        if (req.body.vendorStatus) {
+            if (!['pending', 'approved', 'rejected', 'suspended'].includes(req.body.vendorStatus)) return res.status(400).json({ message: 'Invalid vendor status' });
+            user.vendorStatus = req.body.vendorStatus;
+        }
         if (req.body.storeName) user.storeName = req.body.storeName;
 
         const updated = await User.save(user);

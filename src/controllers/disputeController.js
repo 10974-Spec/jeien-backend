@@ -11,8 +11,15 @@ const createDispute = async (req, res) => {
 
         const order = await Order.findById(orderId);
         if (!order) return res.status(404).json({ message: 'Order not found' });
+        if (!reason || !description) return res.status(400).json({ message: 'Reason and description are required' });
 
-        const vendorId = order.orderItems[0]?.vendor || null;
+        // Only the buyer, a vendor on the order, or an admin may dispute it.
+        const buyerId = order.user?._id?.toString() || order.user?.toString();
+        const vendorIds = (order.orderItems || []).map((i) => i.vendor?._id?.toString() || i.vendor?.toString());
+        if (req.user.role !== 'admin' && buyerId !== req.user._id.toString() && !vendorIds.includes(req.user._id.toString())) {
+            return res.status(403).json({ message: 'Not authorized to dispute this order' });
+        }
+        const vendorId = vendorIds.find((id) => id && id !== buyerId) || vendorIds[0] || null;
 
         const dispute = await Dispute.create({
             order: orderId,
@@ -98,6 +105,11 @@ const addDisputeMessage = async (req, res) => {
         const { message } = req.body;
         const dispute = await Dispute.findById(req.params.id);
         if (!dispute) return res.status(404).json({ message: 'Dispute not found' });
+        if (!message || !String(message).trim()) return res.status(400).json({ message: 'Message is required' });
+        const participantIds = [dispute.user, dispute.vendor].map((v) => v?._id?.toString() || v?.toString());
+        if (req.user.role !== 'admin' && !participantIds.includes(req.user._id.toString())) {
+            return res.status(403).json({ message: 'Not authorized' });
+        }
 
         await pool.query(
             'INSERT INTO dispute_messages (dispute_id, sender_id, message) VALUES ($1,$2,$3)',
