@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const Product = require('../models/Product');
 const Follow = require('../models/Follow');
+const Review = require('../models/Review');
 
 // @desc    Get top vendors with stats
 // @route   GET /api/vendors/top
@@ -40,6 +41,7 @@ const getVendorProfile = async (req, res) => {
         }
 
         const products = await Product.find({ vendor: vendor._id, isActive: true, isApproved: true });
+        const reviewStats = await Review.statsForVendor(vendor._id).catch(() => ({ rating: null, reviews: 0 }));
 
         let isFollowing = false;
         if (req.user) {
@@ -54,12 +56,12 @@ const getVendorProfile = async (req, res) => {
                 image: vendor.storeLogo || vendor.profileImage || `https://ui-avatars.com/api/?name=${vendor.name}`,
                 coverImage: vendor.storeBanner || 'https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&q=80&w=1200&h=400',
                 followersCount: vendor.followersCount,
-                location: "Global",
+                location: vendor.location || "",
                 joined: new Date(vendor.createdAt).toDateString(),
                 description: vendor.storeDescription,
                 isVerified: Boolean(vendor.isVerified && vendor.vendorStatus === 'approved'),
-                rating: 4.8,
-                reviews: 124
+                rating: reviewStats.rating,
+                reviews: reviewStats.reviews
             },
             products,
             isFollowing
