@@ -61,6 +61,15 @@ const Review = {
         );
         return rowToReview(rows[0]);
     },
+    async statsForVendor(vendorId) {
+        const { rows } = await pool.query(
+            `SELECT COUNT(*)::int AS reviews, AVG(rating)::float AS rating
+             FROM reviews WHERE vendor_id = $1`,
+            [vendorId]
+        );
+        const row = rows[0] || {};
+        return { reviews: row.reviews || 0, rating: row.reviews ? Number(row.rating.toFixed(1)) : null };
+    },
     async findByIdAndDelete(id) {
         await pool.query('DELETE FROM reviews WHERE id = $1', [id]);
     },
