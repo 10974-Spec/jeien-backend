@@ -2,7 +2,7 @@ const express = require('express');
 const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const router = express.Router();
-const { registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword } = require('../controllers/authController');
+const { registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword, requestVendorOtp, verifyVendorOtp } = require('../controllers/authController');
 
 const { protect } = require('../middleware/authMiddleware');
 const generateToken = require('../utils/generateToken');
@@ -37,6 +37,8 @@ if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
 // Standard auth routes
 router.post('/register', registerUser);
 router.post('/login', loginUser);
+router.post('/vendor/request-otp', requestVendorOtp);
+router.post('/vendor/verify-otp', verifyVendorOtp);
 router.get('/profile', protect, getUserProfile);
 router.put('/profile', protect, updateProfile);
 router.post('/forgot-password', forgotPassword);

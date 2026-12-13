@@ -66,9 +66,11 @@ const createReconciler = (deps) => {
     const markOrderPaid = async (order, paidAt, source) => {
         order.isPaid = true;
         order.paidAt = order.paidAt || paidAt || new Date(deps.now()).toISOString();
-        // Do not regress an order the admin already moved on (processing,
-        // delivered, ...); only a still-pending order becomes 'paid'.
-        if (order.status === 'pending') order.status = 'paid';
+        // Invoice UIs key off status/paymentStatus, not isPaid alone. A paid
+        // order left at pending (any casing) must read PAID everywhere.
+        if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
+        order.paymentStatus = 'PAID';
+        order.invoiceStatus = 'PAID';
         await deps.Order.save(order);
         console.log(`[M-Pesa] Reconciled order ${order._id} to PAID (${source})`);
         return order;
@@ -76,7 +78,16 @@ const createReconciler = (deps) => {
 
     const reconcileOrder = async (order) => {
         try {
-            if (!order || order.isPaid) return order;
+            if (!order) return order;
+            if (order.isPaid) {
+                // Self-heal split-brain rows: is_paid=true but status still
+                // pending / paidAt missing -> invoice showed PENDING.
+                if (!order.status || String(order.status).toLowerCase() === 'pending' || !order.paidAt) {
+                    return await markOrderPaid(order, order.paidAt, 'already-paid order normalization');
+                }
+                order.paymentStatus = 'PAID'; order.invoiceStatus = 'PAID';
+                return order;
+            }
             const payments = await deps.Payment.findByOrder(order._id);
             if (!payments || payments.length === 0) return order;
 
@@ -134,7 +145,7 @@ const createReconciler = (deps) => {
     };
 
     const reconcileOrders = async (orders) => {
-        const unpaid = (orders || []).filter((o) => o && !o.isPaid).slice(0, MAX_RECONCILE_PER_REQUEST);
+        const unpaid = (orders || []).filter((o) => o && (!o.isPaid || !o.paidAt || !o.status || String(o.status).toLowerCase() === 'pending')).slice(0, MAX_RECONCILE_PER_REQUEST);
         for (const order of unpaid) {
             await reconcileOrder(order);
         }

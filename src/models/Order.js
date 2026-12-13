@@ -12,7 +12,9 @@ const rowToOrder = (row) => {
         totalPrice: parseFloat(row.total_price || 0),
         isPaid: row.is_paid,
         paidAt: row.paid_at,
-        status: row.status,
+        status: row.is_paid && (!row.status || String(row.status).toLowerCase()==='pending') ? 'paid' : row.status,
+        paymentStatus: row.is_paid ? 'PAID' : 'PENDING',
+        invoiceStatus: row.is_paid ? 'PAID' : 'PENDING',
         createdAt: row.created_at, updatedAt: row.updated_at,
         // joined user fields
         userName: row.user_name,

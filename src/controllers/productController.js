@@ -137,4 +137,18 @@ const deleteProduct = async (req, res) => {
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
-module.exports = { getProducts, getMyProducts, getProductById, createProduct, updateProduct, deleteProduct };
+
+// POST /api/products/quick — seamless vendor upload: photos + name + price + description only
+const quickCreateProduct=async(req,res)=>{try{
+ const {name,price,description,category,stock}=req.body;
+ const images=(req.files||[]).map(f=>f.path);
+ const imageUrls=req.body.imageUrls?(Array.isArray(req.body.imageUrls)?req.body.imageUrls:String(req.body.imageUrls).split(',')):[]; 
+ const allImages=[...images,...imageUrls.map(x=>x.trim()).filter(Boolean)];
+ if(!name||!description) return res.status(400).json({message:'Product name and description required'});
+ if(!(Number(price)>0)) return res.status(400).json({message:'Enter a valid price in KSh'});
+ if(!allImages.length) return res.status(400).json({message:'Add at least one product photo'});
+ const product=await Product.create({name:String(name).trim(),price:Number(price),description:String(description).trim(),category:category||'General',stock:Number(stock)||1,images:allImages,vendor:req.user._id,isApproved:false,isActive:true});
+ res.status(201).json({...product,readyForJeien:true,status:'pending_approval',message:'Product uploaded — appears on jeien.com after approval'});
+}catch(e){res.status(400).json({message:e.message});}};
+
+module.exports = { quickCreateProduct, getProducts, getMyProducts, getProductById, createProduct, updateProduct, deleteProduct };

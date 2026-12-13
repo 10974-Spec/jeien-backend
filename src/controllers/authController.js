@@ -5,6 +5,9 @@ const generateToken = require('../utils/generateToken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const ActionLog = require('../models/ActionLog');
+const { pool } = require('../config/db');
+const sendSMS = require('../utils/sms');
+const { normalizePhone, hashOtp, generateOtp, verifyOtpHash, OTP_TTL_MS, MAX_ATTEMPTS } = require('../utils/vendorOtp');
 
 // helper to fire-and-forget a notification
 const notify = (type, title, message, data = {}) =>
@@ -19,8 +22,8 @@ const registerUser = async (req, res) => {
         const userRole = role || 'user';
 
         if (userRole !== 'user') {
-            if (!email || !password) return res.status(400).json({ message: 'Email and password are required for vendors' });
-            const userExists = await User.findOne({ email });
+            if (!phone && !(email && password)) return res.status(400).json({ message: 'Phone number is required for vendors (password no longer required)' });
+            const userExists = email ? await User.findOne({ email }) : await User.findOne({ phone: normalizePhone(phone)||phone, role:'vendor' });
             if (userExists) return res.status(400).json({ message: 'User already exists with this email' });
         } else {
             if (!phone) return res.status(400).json({ message: 'Phone number is required for buyers' });
@@ -217,4 +220,37 @@ const resetPassword = async (req, res) => {
     }
 };
 
-module.exports = { registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword };
+
+const ensureOtpTable=async()=>pool.query(`CREATE TABLE IF NOT EXISTS vendor_otps (phone VARCHAR(20) PRIMARY KEY, code_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, attempts INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW())`);
+// POST /api/auth/vendor/request-otp {phone} — no password, SMS code only
+const requestVendorOtp=async(req,res)=>{try{
+ const phone=normalizePhone(req.body.phone); if(!phone) return res.status(400).json({message:'Enter a valid Kenyan phone number e.g. 0712345678'});
+ await ensureOtpTable();
+ const {rows}=await pool.query('SELECT created_at FROM vendor_otps WHERE phone=$1',[phone]);
+ if(rows[0] && Date.now()-new Date(rows[0].created_at).getTime()<60000) return res.status(429).json({message:'Wait 1 minute before requesting another code'});
+ const code=generateOtp();
+ await pool.query(`INSERT INTO vendor_otps(phone,code_hash,expires_at,attempts,created_at) VALUES($1,$2,$3,0,NOW()) ON CONFLICT(phone) DO UPDATE SET code_hash=$2,expires_at=$3,attempts=0,created_at=NOW()`,[phone,hashOtp(phone,code),new Date(Date.now()+OTP_TTL_MS)]);
+ await sendSMS(phone,`Your Jeien vendor code is ${code}. Valid 10 minutes. Do not share it.`);
+ res.json({message:'Code sent by SMS',phone,expiresInSeconds:600});
+}catch(e){res.status(500).json({message:e.message});}};
+// POST /api/auth/vendor/verify-otp {phone,code,name?,storeName?,storeDescription?}
+// Creates vendor on first verify, logs in existing vendor. No password ever.
+const verifyVendorOtp=async(req,res)=>{try{
+ const phone=normalizePhone(req.body.phone); const code=String(req.body.code||'').trim();
+ if(!phone||!/^\d{6}$/.test(code)) return res.status(400).json({message:'Phone and 6-digit code required'});
+ await ensureOtpTable();
+ const {rows}=await pool.query('SELECT * FROM vendor_otps WHERE phone=$1',[phone]); const rec=rows[0];
+ if(!rec||new Date(rec.expires_at)<new Date()) return res.status(401).json({message:'Code expired, request a new one'});
+ if(rec.attempts>=MAX_ATTEMPTS) return res.status(429).json({message:'Too many attempts, request a new code'});
+ if(!verifyOtpHash(phone,code,rec.code_hash)){await pool.query('UPDATE vendor_otps SET attempts=attempts+1 WHERE phone=$1',[phone]);return res.status(401).json({message:'Wrong code'});}
+ await pool.query('DELETE FROM vendor_otps WHERE phone=$1',[phone]);
+ let user=await User.findOne({phone,role:'vendor'})||await User.findOne({phone:phone.replace('+',''),role:'vendor'})||await User.findOne({phone:'0'+phone.slice(4),role:'vendor'});
+ if(user && user.role!=='vendor') return res.status(409).json({message:'Phone already registered as buyer/admin'});
+ if(!user){
+   const auto=await Setting.findOne({key:'auto_approve_vendors'}).catch(()=>null);
+   user=await User.create({name:req.body.name||req.body.storeName||'Jeien Vendor',email:req.body.email||null,password:null,phone,role:'vendor',storeName:req.body.storeName||req.body.name||'My Store',storeDescription:req.body.storeDescription||'',vendorStatus:auto&&auto.value===true?'approved':'pending',isVerified:true});
+ } else { user.isVerified=true; if(req.body.storeName)user.storeName=req.body.storeName; if(req.body.name)user.name=req.body.name; user=await User.save(user); }
+ res.json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,storeName:user.storeName,token:generateToken(user._id),nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description)'});
+}catch(e){res.status(500).json({message:e.message});}};
+
+module.exports = { requestVendorOtp, verifyVendorOtp, registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword };

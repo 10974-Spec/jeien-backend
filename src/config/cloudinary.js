@@ -12,10 +12,10 @@ const storage = new CloudinaryStorage({
     cloudinary: cloudinary,
     params: {
         folder: 'jeien_products',
-        allowed_formats: ['jpg', 'png', 'jpeg'],
+        allowed_formats: ['jpg','png','jpeg','webp'],
     },
 });
 
-const parser = multer({ storage: storage });
+const parser = multer({ storage, limits:{fileSize:8*1024*1024,files:10} });
 
 module.exports = { cloudinary, parser };
