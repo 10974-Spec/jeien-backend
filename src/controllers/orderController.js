@@ -3,10 +3,74 @@ const Product = require('../models/Product');
 const Payout = require('../models/Payout');
 const Setting = require('../models/Setting');
 const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliation');
+const sendSMS = require('../utils/sms');
+const generateInvoice = require('../utils/pdf');
+const { normalizePhone } = require('../utils/vendorOtp');
+const {
+    parseGuestCheckout, normalizeShippingAddress, optionalEmail,
+    generateGuestToken, hashGuestToken, guestAccessOk, guestCredentials,
+    publicOrder, buyerPhone, buyerName, buyerEmail,
+    buildManualContact, sellerContactsFromOrder,
+} = require('../utils/guestCheckout');
 
-// @desc    Create new order
-// @route   POST /api/orders
-// @access  Private
+// No SMS/email is available yet: every buyer-facing order response carries
+// seller contact + manual instructions instead. Settings lookup is
+// fail-soft — a settings/DB hiccup must never fail checkout.
+const MANUAL_SETTING_KEYS = ['support_phone', 'seller_phone', 'seller_whatsapp',
+    'contact_email', 'site_name', 'manual_payment_instructions'];
+const withManualContact = async (view, order, extraSellers = []) => {
+    const settings = {};
+    await Promise.all(MANUAL_SETTING_KEYS.map(async (key) => {
+        try {
+            const row = await Setting.findOne({ key });
+            if (row && row.value !== undefined && row.value !== null && row.value !== '') settings[key] = row.value;
+        } catch (_) { /* fail-soft */ }
+    }));
+    const manual = buildManualContact(order, {
+        settings,
+        sellers: sellerContactsFromOrder(order, extraSellers),
+    });
+    return {
+        ...view,
+        sellerContact: manual.sellers,
+        supportContact: manual.support,
+        manualInstructions: manual.manualInstructions,
+        nextSteps: manual.instructions,
+        notifications: manual.notifications,
+    };
+};
+
+// SMS/email are optional future config (none available now): attempts are
+// fail-soft/skipped when unconfigured and must never fail an order.
+const notifyBuyerSms = async (phone, message) => {
+    if (!phone) return;
+    try { await sendSMS(phone, message); } catch (e) { console.error('Buyer SMS failed:', e.message); }
+};
+const orderRef = (order) => String(order?._id || '').slice(-8).toUpperCase();
+
+// Who may see/act on an order: its account owner, an admin, a vendor with
+// items in it, or the guest buyer proving phone + order id / guest token.
+const canAccessOrder = (req, order, { vendorItems = false } = {}) => {
+    if (!order) return false;
+    if (req.user) {
+        const userId = order.user?._id?.toString() || (typeof order.user === 'string' ? order.user : null);
+        if (userId && userId === req.user._id.toString()) return true;
+        if (req.user.role === 'admin') return true;
+        if (vendorItems && req.user.role === 'vendor') {
+            return (order.orderItems || []).some((item) => {
+                const vid = item.vendor?._id?.toString() || item.vendor?.toString();
+                return vid === req.user._id.toString();
+            });
+        }
+    }
+    return guestAccessOk(order, guestCredentials(req));
+};
+
+// @desc    Create new order (account or guest)
+// @route   POST /api/orders  (alias POST /api/orders/guest)
+// @access  Public — guests need only phone + shipping address; email is
+//          optional and never blocks checkout. Logged-in buyers keep the
+//          previous behaviour (no new required fields).
 // Prices/totals are computed from the DB, never trusted from the client:
 // a tampered itemsPrice/totalPrice/price in the request is ignored.
 const addOrderItems = async (req, res) => {
@@ -21,8 +85,21 @@ const addOrderItems = async (req, res) => {
         if (!Number.isFinite(shippingPrice) || shippingPrice < 0 || !Number.isFinite(taxPrice) || taxPrice < 0) {
             return res.status(400).json({ message: 'Invalid shipping/tax amount' });
         }
-        if (shippingAddress !== undefined && (typeof shippingAddress !== 'object' || shippingAddress === null || Array.isArray(shippingAddress))) {
+        if (shippingAddress !== undefined && shippingAddress !== null
+            && typeof shippingAddress !== 'string'
+            && (typeof shippingAddress !== 'object' || Array.isArray(shippingAddress))) {
             return res.status(400).json({ message: 'Invalid shipping address' });
+        }
+
+        // Guest = no account. Phone + shipping address are required, email
+        // optional/absent (parseGuestCheckout never fails on email).
+        const isGuest = !req.user;
+        let guest = null;
+        let guestToken = null;
+        if (isGuest) {
+            try { guest = parseGuestCheckout(req.body); }
+            catch (e) { return res.status(e.status || 400).json({ message: e.message }); }
+            guestToken = generateGuestToken();
         }
 
         // Aggregate duplicate lines so stock cannot be bypassed by splitting.
@@ -36,6 +113,7 @@ const addOrderItems = async (req, res) => {
         }
 
         const enrichedItems = [];
+        const sellerContacts = [];
         let itemsPrice = 0;
         for (const [productId, quantity] of qtyByProduct) {
             const product = await Product.findById(productId);
@@ -54,6 +132,11 @@ const addOrderItems = async (req, res) => {
                 && quantity >= (Number(product.wholesaleMinQty) || 5);
             const price = useWholesale ? Number(product.wholesalePrice) : Number(product.price);
             itemsPrice += price * quantity;
+            sellerContacts.push({
+                vendorId, storeName: product.vendorStoreName || product.vendor?.storeName,
+                name: product.vendorName || product.vendor?.name,
+                phone: product.vendorPhone || product.vendor?.phone,
+            });
             enrichedItems.push({
                 product: product._id,
                 name: product.name,
@@ -89,10 +172,25 @@ const addOrderItems = async (req, res) => {
         const round2 = (n) => Math.round(n * 100) / 100;
         const totalPrice = round2(Math.max(0, itemsPrice - discount) + effectiveShipping + taxPrice);
 
+        // Account buyers: keep any phone/address they sent, require neither.
+        const accountPhone = !isGuest
+            ? normalizePhone(req.body.phone || req.body.phoneNumber || shippingAddress?.phone || req.user.phone || '')
+            : null;
+        const effectiveAddress = isGuest
+            ? guest.shippingAddress
+            : (normalizeShippingAddress(shippingAddress)
+                || (shippingAddress && typeof shippingAddress === 'object' ? shippingAddress : {}));
+        if (!isGuest && accountPhone && !effectiveAddress.phone) effectiveAddress.phone = accountPhone;
+
         const createdOrder = await Order.create({
             orderItems: enrichedItems,
-            user: req.user._id,
-            shippingAddress: shippingAddress || {},
+            user: isGuest ? null : req.user._id,
+            isGuest,
+            guestName: isGuest ? guest.name : null,
+            guestPhone: isGuest ? guest.phone : null,
+            guestEmail: isGuest ? guest.email : optionalEmail(req.body.email),
+            guestTokenHash: isGuest ? hashGuestToken(guestToken) : null,
+            shippingAddress: effectiveAddress,
             paymentMethod: typeof paymentMethod === 'string' && paymentMethod.trim() ? paymentMethod.trim().slice(0, 50) : 'M-Pesa',
             itemsPrice: round2(itemsPrice),
             taxPrice,
@@ -101,7 +199,21 @@ const addOrderItems = async (req, res) => {
             totalPrice,
         });
 
-        res.status(201).json(createdOrder);
+        const buyerSmsPhone = isGuest ? guest.phone : accountPhone;
+        await notifyBuyerSms(buyerSmsPhone,
+            `Jeien: order ${orderRef(createdOrder)} received, total KSh ${totalPrice}. `
+            + `Track it with your phone number + order ID ${createdOrder._id}, and contact the seller manually to confirm.`);
+
+        const body = await withManualContact(publicOrder(createdOrder), createdOrder, sellerContacts);
+        if (isGuest) {
+            // Token shown once; tracking also works with phone + order id.
+            body.guestToken = guestToken;
+            body.tracking = {
+                orderId: createdOrder._id, phone: guest.phone, guestToken,
+                lookup: 'POST /api/orders/track {orderId, phone} or {orderId, guestToken}',
+            };
+        }
+        res.status(201).json(body);
     } catch (e) {
         res.status(400).json({ message: e.message });
     }
@@ -111,27 +223,77 @@ const addOrderItems = async (req, res) => {
 // @route   GET /api/orders/:id
 // @access  Private
 const getOrderById = async (req, res) => {
-    const order = await Order.findById(req.params.id);
-
-    if (order) {
-        const userId = order.user?._id?.toString() || order.user?.toString();
-        if (userId !== req.user._id.toString() && req.user.role !== 'admin') {
-            if (req.user.role === 'vendor') {
-                const hasItems = order.orderItems.some(item => {
-                    const vid = item.vendor?._id?.toString() || item.vendor?.toString();
-                    return vid === req.user._id.toString();
-                });
-                if (!hasItems) return res.status(401).json({ message: 'Not authorized' });
-            } else {
-                return res.status(401).json({ message: 'Not authorized' });
-            }
+    try {
+        const order = await Order.findById(req.params.id).catch(() => null);
+        if (!order) return res.status(404).json({ message: 'Order not found' });
+        if (!canAccessOrder(req, order, { vendorItems: true })) {
+            return res.status(401).json({ message: 'Not authorized. Guests: add ?phone=<your phone> or ?guestToken=<token>.' });
         }
         // Heal a paid-but-PENDING order if the M-Pesa callback never landed.
         await reconcileOrder(order);
-        res.json(order);
-    } else {
-        res.status(404).json({ message: 'Order not found' });
-    }
+        res.json(await withManualContact(publicOrder(order), order));
+    } catch (e) { res.status(500).json({ message: e.message }); }
+};
+
+// @desc    Track an order as a guest: phone + order id, or guest token
+// @route   POST /api/orders/track {orderId, phone|guestToken}
+//          GET  /api/orders/track/:id?phone=...|guestToken=...
+// @access  Public (phone/token proof; wrong proof reads as not found)
+const trackGuestOrder = async (req, res) => {
+    try {
+        const orderId = req.params.id || req.body?.orderId || req.body?.id || req.query?.orderId;
+        const creds = guestCredentials(req);
+        if (!orderId) return res.status(400).json({ message: 'Order ID is required' });
+        if (!creds.phone && !creds.token && !req.user) {
+            return res.status(400).json({ message: 'Provide your phone number or guest token to track this order' });
+        }
+        const order = await Order.findById(orderId).catch(() => null);
+        if (!order || !canAccessOrder(req, order)) {
+            return res.status(404).json({ message: 'Order not found. Check the order ID and phone number.' });
+        }
+        await reconcileOrder(order);
+        res.json(await withManualContact(publicOrder(order), order));
+    } catch (e) { res.status(500).json({ message: e.message }); }
+};
+
+// @desc    Invoice for an order (PDF, or ?format=json)
+// @route   GET /api/orders/:id/invoice?phone=...|guestToken=...
+// @access  Owner/admin/vendor, or guest buyer by phone/token. No email needed.
+const getOrderInvoice = async (req, res) => {
+    try {
+        const order = await Order.findById(req.params.id).catch(() => null);
+        if (!order) return res.status(404).json({ message: 'Order not found' });
+        if (!canAccessOrder(req, order, { vendorItems: true })) {
+            return res.status(401).json({ message: 'Not authorized. Guests: add ?phone=<your phone> or ?guestToken=<token>.' });
+        }
+        await reconcileOrder(order);
+        const view = await withManualContact(publicOrder(order), order);
+        if (String(req.query?.format || '').toLowerCase() === 'json') {
+            return res.json({
+                invoiceNumber: view._id,
+                orderId: view._id,
+                isGuest: view.isGuest,
+                buyer: { name: buyerName(order), phone: buyerPhone(order), email: buyerEmail(order) },
+                shippingAddress: view.shippingAddress || {},
+                orderItems: view.orderItems || [],
+                totalPrice: view.totalPrice,
+                paymentMethod: view.paymentMethod || 'M-Pesa',
+                isPaid: Boolean(view.isPaid),
+                paidAt: view.paidAt || null,
+                status: view.status,
+                paymentStatus: view.paymentStatus || (view.isPaid ? 'PAID' : 'PENDING'),
+                invoiceStatus: view.invoiceStatus || (view.isPaid ? 'PAID' : 'PENDING'),
+                balanceDue: view.isPaid ? 0 : Number(view.totalPrice || 0),
+                createdAt: view.createdAt,
+                sellerContact: view.sellerContact,
+                supportContact: view.supportContact,
+                manualInstructions: view.manualInstructions,
+                nextSteps: view.nextSteps,
+                notifications: view.notifications,
+            });
+        }
+        return generateInvoice(view, res);
+    } catch (e) { return res.status(500).json({ message: e.message }); }
 };
 
 // @desc    Update order to paid (manual, admin only — route also enforces)
@@ -154,7 +316,7 @@ const updateOrderToPaid = async (req, res) => {
             if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
         }
         const updatedOrder = await Order.save(order);
-        res.json({ ...updatedOrder, paymentStatus: 'PAID', invoiceStatus: 'PAID' });
+        res.json({ ...publicOrder(updatedOrder), paymentStatus: 'PAID', invoiceStatus: 'PAID' });
     } else {
         res.status(404).json({ message: 'Order not found' });
     }
@@ -173,7 +335,9 @@ const updateOrderToDelivered = async (req, res) => {
         }
         order.status = 'delivered';
         const updatedOrder = await Order.save(order);
-        res.json(updatedOrder);
+        await notifyBuyerSms(buyerPhone(order),
+            `Jeien: order ${orderRef(order)} has been delivered. Thank you for shopping with us!`);
+        res.json(publicOrder(updatedOrder));
     } else {
         res.status(404).json({ message: 'Order not found' });
     }
@@ -186,13 +350,13 @@ const updateOrderToCompleted = async (req, res) => {
     const order = await Order.findById(req.params.id);
 
     if (order) {
-        const userId = order.user?._id?.toString() || order.user?.toString();
-        if (userId !== req.user._id.toString() && req.user.role !== 'admin') {
+        // Owner/admin, or the guest buyer by phone/token.
+        if (!canAccessOrder(req, order)) {
             return res.status(401).json({ message: 'Not authorized' });
         }
 
         if (!order.isPaid) return res.status(400).json({ message: 'Order has not been paid' });
-        if (order.status === 'completed') return res.json(order); // idempotent: no duplicate payouts
+        if (order.status === 'completed') return res.json(publicOrder(order)); // idempotent: no duplicate payouts
         if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
             return res.status(400).json({ message: `Order is ${order.status}` });
         }
@@ -224,7 +388,7 @@ const updateOrderToCompleted = async (req, res) => {
         }
 
         const updatedOrder = await Order.save(order);
-        res.json(updatedOrder);
+        res.json(publicOrder(updatedOrder));
     } else {
         res.status(404).json({ message: 'Order not found' });
     }
@@ -236,7 +400,7 @@ const updateOrderToCompleted = async (req, res) => {
 const getMyOrders = async (req, res) => {
     const orders = await Order.find({ user: req.user._id });
     await reconcileOrders(orders);
-    res.json(orders);
+    res.json(orders.map(publicOrder));
 };
 
 // @desc    Get all orders (admin)
@@ -245,7 +409,7 @@ const getMyOrders = async (req, res) => {
 const getOrders = async (req, res) => {
     const orders = await Order.find({});
     await reconcileOrders(orders);
-    res.json(orders);
+    res.json(orders.map(publicOrder));
 };
 
 // @desc    Get orders containing vendor's products
@@ -266,7 +430,7 @@ const getVendorOrders = async (req, res) => {
             return orderObj;
         });
 
-        res.json(filtered);
+        res.json(filtered.map(publicOrder));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -290,13 +454,20 @@ const updateOrderItemStatus = async (req, res) => {
         if (!allowed.includes(req.body.status)) return res.status(400).json({ message: 'Invalid item status' });
         await Order.updateItemStatus(req.params.id, req.params.itemId, req.body.status);
         const updated = await Order.findById(req.params.id);
-        res.json(updated);
+        if (['shipped', 'delivered'].includes(req.body.status)) {
+            await notifyBuyerSms(buyerPhone(updated),
+                `Jeien: an item in order ${orderRef(updated)} is now ${req.body.status}. Track with your phone number + order ID.`);
+        }
+        res.json(publicOrder(updated));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
 module.exports = {
     addOrderItems,
     getOrderById,
+    trackGuestOrder,
+    getOrderInvoice,
+    canAccessOrder,
     updateOrderToPaid,
     updateOrderToDelivered,
     updateOrderToCompleted,

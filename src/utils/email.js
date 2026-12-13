@@ -16,30 +16,31 @@ const sendEmail = async ({ email, subject, message, html }) => {
     const user = process.env.SMTP_USER || process.env.EMAIL_FROM;
     const pass = process.env.SMTP_PASS || process.env.EMAIL_PASS;
 
-    if (!user || !pass) {
-        console.warn('[sendEmail] SMTP credentials not configured. Email not sent to:', email);
-        // Log the message so it is not silently lost
-        console.log('[sendEmail] Subject:', subject);
-        console.log('[sendEmail] Body:', message);
-        return;
+    // Email is optional/future config (configured later): unconfigured or
+    // failing email is fail-soft and must never fail checkout or an order.
+    if (!email || !user || !pass) {
+        return { skipped: true, reason: 'email_not_configured' };
     }
-
-    const transporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465,
-        auth: { user, pass },
-    });
-
-    await transporter.sendMail({
-        from: `"Jeien Support" <${user}>`,
-        to: email,
-        subject,
-        text: message,
-        html: html || message,
-    });
-
-    console.log(`[sendEmail] Email sent to ${email}: ${subject}`);
+    try {
+        const transporter = nodemailer.createTransport({
+            host,
+            port,
+            secure: port === 465,
+            auth: { user, pass },
+        });
+        await transporter.sendMail({
+            from: `"Jeien Support" <${user}>`,
+            to: email,
+            subject,
+            text: message,
+            html: html || message,
+        });
+        console.log(`[sendEmail] Email sent to ${email}: ${subject}`);
+        return { sent: true };
+    } catch (error) {
+        console.error('[sendEmail] failed (fail-soft):', error.message);
+        return { skipped: true, reason: 'email_failed' };
+    }
 };
 
 module.exports = { sendEmail };

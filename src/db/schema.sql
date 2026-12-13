@@ -68,7 +68,13 @@ CREATE TABLE IF NOT EXISTS products (
 -- ORDERS
 CREATE TABLE IF NOT EXISTS orders (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- Nullable: guest checkout (phone + shipping address, email optional)
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    guest_name VARCHAR(255),
+    guest_phone VARCHAR(50),
+    guest_email VARCHAR(255),
+    guest_token_hash TEXT,
+    is_guest BOOLEAN DEFAULT false,
     shipping_address JSONB DEFAULT '{}',
     payment_method VARCHAR(50) DEFAULT 'M-Pesa',
     payment_result JSONB DEFAULT '{}',
@@ -97,7 +103,8 @@ CREATE TABLE IF NOT EXISTS order_items (
 CREATE TABLE IF NOT EXISTS payments (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- Nullable: guest payments have no account
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
     amount NUMERIC(12,2) NOT NULL,
     phone_number VARCHAR(20) NOT NULL,
     checkout_request_id VARCHAR(255) UNIQUE NOT NULL,
@@ -263,3 +270,14 @@ CREATE INDEX IF NOT EXISTS idx_settings_key ON settings(key);
 CREATE INDEX IF NOT EXISTS idx_action_logs_created ON action_logs(created_at);
 
 CREATE TABLE IF NOT EXISTS vendor_otps (phone VARCHAR(20) PRIMARY KEY, code_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, attempts INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW());
+
+-- Guest checkout upgrade for existing databases (idempotent; the server
+-- also applies these lazily via ensureGuestSchema on first guest use).
+ALTER TABLE orders ALTER COLUMN user_id DROP NOT NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_name VARCHAR(255);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_phone VARCHAR(50);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_email VARCHAR(255);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_token_hash TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_guest BOOLEAN DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_orders_guest_phone ON orders(guest_phone);
+ALTER TABLE payments ALTER COLUMN user_id DROP NOT NULL;
