@@ -1,4 +1,5 @@
 const { pool } = require('../config/db');
+const { ensureGuestSchema } = require('../utils/guestCheckout');
 
 const rowToOrder = (row) => {
     if (!row) return null;
@@ -19,10 +20,17 @@ const rowToOrder = (row) => {
         paymentStatus: row.is_paid ? 'PAID' : 'PENDING',
         invoiceStatus: row.is_paid ? 'PAID' : 'PENDING',
         createdAt: row.created_at, updatedAt: row.updated_at,
-        // joined user fields
-        userName: row.user_name,
-        userEmail: row.user_email,
-        userPhone: row.user_phone,
+        // guest checkout (phone + shipping address, email optional)
+        isGuest: row.is_guest === true || !row.user_id,
+        guestName: row.guest_name || null,
+        guestPhone: row.guest_phone || null,
+        guestEmail: row.guest_email || null,
+        guestTokenHash: row.guest_token_hash || null,
+        // joined user fields (guest fallbacks so admin/vendor views show
+        // the buyer phone/name even with no account and no email)
+        userName: row.user_name || row.guest_name || null,
+        userEmail: row.user_email || row.guest_email || null,
+        userPhone: row.user_phone || row.guest_phone || null,
     };
 };
 
@@ -40,6 +48,7 @@ const rowToItem = (row) => ({
     productImages: row.product_images,
     vendorName: row.vendor_name,
     vendorStoreName: row.vendor_store_name,
+    vendorPhone: row.vendor_phone || null,
     // full product object if populated
     ...(row.product_name ? {
         product: {
@@ -56,7 +65,7 @@ async function attachItems(orders, populateProduct = false, populateVendor = fal
     let itemQuery = `
         SELECT oi.*,
           p.name AS product_name, p.images AS product_images, p.price AS product_price,
-          u.name AS vendor_name, u.store_name AS vendor_store_name
+          u.name AS vendor_name, u.store_name AS vendor_store_name, u.phone AS vendor_phone
         FROM order_items oi
         LEFT JOIN products p ON oi.product_id = p.id
         LEFT JOIN users u ON oi.vendor_id = u.id
@@ -80,8 +89,10 @@ const Order = {
         );
         if (!rows[0]) return null;
         const order = rowToOrder(rows[0]);
-        if (order.userName) {
+        if (rows[0].user_id) {
             order.user = { _id: rows[0].user_id, id: rows[0].user_id, name: order.userName, email: order.userEmail, phone: order.userPhone };
+        } else {
+            order.user = null; // guest order: no account behind it
         }
         const [withItems] = await attachItems([order]);
         return withItems;
@@ -103,26 +114,37 @@ const Order = {
             values.push(filter.isPaid);
             query += ` AND o.is_paid = $${values.length}`;
         }
+        if (filter.guestPhone) {
+            values.push(filter.guestPhone);
+            query += ` AND o.guest_phone = $${values.length}`;
+        }
         query += ` ORDER BY o.created_at DESC`;
         const { rows } = await pool.query(query, values);
         const orders = rows.map(row => {
             const o = rowToOrder(row);
-            o.user = { _id: row.user_id, id: row.user_id, name: row.user_name, email: row.user_email, phone: row.user_phone };
+            o.user = row.user_id
+                ? { _id: row.user_id, id: row.user_id, name: row.user_name, email: row.user_email, phone: row.user_phone }
+                : null;
             return o;
         });
         return attachItems(orders);
     },
     async create(data) {
+        await ensureGuestSchema(pool);
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
             const { rows } = await client.query(
-                `INSERT INTO orders (user_id, shipping_address, payment_method, total_price, status)
-                 VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+                `INSERT INTO orders (user_id, shipping_address, payment_method, total_price, status,
+                     guest_name, guest_phone, guest_email, guest_token_hash, is_guest)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
                 [
-                    data.user, JSON.stringify(data.shippingAddress || {}),
+                    data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
                     data.totalPrice || 0, 'pending',
+                    data.guestName || null, data.guestPhone || null,
+                    data.guestEmail || null, data.guestTokenHash || null,
+                    Boolean(data.isGuest || !data.user),
                 ]
             );
             const order = rowToOrder(rows[0]);

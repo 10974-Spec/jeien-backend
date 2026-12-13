@@ -4,6 +4,27 @@ const sendSMS = require('../utils/sms');
 const Payment = require('../models/Payment');
 const Order = require('../models/Order');
 const { normalizePhone } = require('../utils/vendorOtp');
+const Setting = require('../models/Setting');
+const { reconcileOrder } = require('../utils/paymentReconciliation');
+const {
+    guestAccessOk, guestCredentials, verifyGuestToken, buyerPhone, buyerEmail,
+    publicOrder, buildManualContact, sellerContactsFromOrder,
+} = require('../utils/guestCheckout');
+
+// Manual seller-contact block for payment responses (no SMS/email yet).
+// Fail-soft: settings errors never block a payment response.
+const manualContactFor = async (order) => {
+    const settings = {};
+    for (const key of ['support_phone', 'seller_phone', 'seller_whatsapp', 'contact_email', 'site_name', 'manual_payment_instructions']) {
+        try { const row = await Setting.findOne({ key }); if (row?.value) settings[key] = row.value; } catch (_) {}
+    }
+    return buildManualContact(order, { settings, sellers: sellerContactsFromOrder(order) });
+};
+const isOwnerOrAdmin = (req, order) => {
+    if (!req.user) return false;
+    const ownerId = order.user?._id?.toString() || (typeof order.user === 'string' ? order.user : null);
+    return (ownerId && ownerId === req.user._id.toString()) || req.user.role === 'admin';
+};
 
 // M-Pesa sends TransactionDate as YYYYMMDDHHmmss in East Africa Time
 // (e.g. 20261210192942). payments.transaction_date is TIMESTAMPTZ, and
@@ -24,26 +45,36 @@ const parseMpesaTransactionDate = (value) => {
 
 // @desc    Initiate STK Push
 // @route   POST /api/payments/stkpush
-// @access  Private
+// @access  Buyer (account owner/admin) or guest buyer. Guests: STK goes to
+//          the checkout phone by default; phoneNumber may be omitted.
+//          Proving phone+order id only pays to that same phone — paying
+//          from a different number needs the guest token (or the account).
 const initiateStkPush = async (req, res) => {
-    const { phoneNumber, orderId } = req.body;
-
-    if (!phoneNumber || !orderId) {
-        return res.status(400).json({ message: 'Missing required fields' });
-    }
-    const normalizedPhone = normalizePhone(phoneNumber);
-    if (!normalizedPhone) return res.status(400).json({ message: 'Enter a valid Kenyan phone number e.g. 0712345678' });
-    const darajaPhone = normalizedPhone.replace('+', '');
+    const { orderId } = req.body;
+    if (!orderId) return res.status(400).json({ message: 'Missing required fields' });
 
     // The amount is the order's server-side total and only the buyer (or an
     // admin) may pay it: a client-supplied amount must never let a KSh 1
     // STK push settle a full-price order via the callback.
     const order = await Order.findById(orderId).catch(() => null);
     if (!order) return res.status(404).json({ message: 'Order not found' });
-    const ownerId = order.user?._id?.toString() || order.user?.toString();
-    if (ownerId !== req.user._id.toString() && req.user.role !== 'admin') {
-        return res.status(403).json({ message: 'Not authorized to pay for this order' });
+
+    const creds = guestCredentials(req);
+    const requestedPhone = req.body.phoneNumber || req.body.phone || null;
+    const ownerOrAdmin = isOwnerOrAdmin(req, order);
+    if (!ownerOrAdmin && !guestAccessOk(order, {
+        phone: creds.phone || requestedPhone, token: creds.token,
+    })) {
+        return res.status(403).json({ message: 'Not authorized to pay for this order. Guests: send your checkout phone number or guest token.' });
     }
+
+    // STK target: explicit number, else the buyer phone from checkout.
+    const normalizedPhone = normalizePhone(requestedPhone || buyerPhone(order) || '');
+    if (!normalizedPhone) return res.status(400).json({ message: 'Enter a valid Kenyan phone number e.g. 0712345678' });
+    if (!ownerOrAdmin && normalizedPhone !== buyerPhone(order) && !verifyGuestToken(order, creds.token)) {
+        return res.status(403).json({ message: 'Guest STK push goes to your checkout phone number. Use your guest token to pay from a different number, or contact the seller manually.' });
+    }
+    const darajaPhone = normalizedPhone.replace('+', '');
     if (order.isPaid) return res.status(400).json({ message: 'Order is already paid' });
     if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
         return res.status(400).json({ message: `Order is ${order.status}` });
@@ -102,7 +133,7 @@ const initiateStkPush = async (req, res) => {
         // Save partial payment info
         await Payment.create({
             order: orderId,
-            user: req.user._id,
+            user: req.user?._id || order.user?._id || (typeof order.user === 'string' ? order.user : null),
             amount: amount,
             phoneNumber: darajaPhone,
             checkoutRequestID: response.data.CheckoutRequestID,
@@ -141,7 +172,17 @@ const initiateStkPush = async (req, res) => {
             }, 6000); // Wait 6s then fire
         }
 
-        res.json(response.data);
+        const manual = await manualContactFor(order);
+        res.json({
+            ...response.data,
+            orderId, phoneNumber: normalizedPhone,
+            message: `M-Pesa STK prompt sent to ${normalizedPhone}. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`,
+            sellerContact: manual.sellers,
+            supportContact: manual.support,
+            manualInstructions: manual.manualInstructions,
+            nextSteps: manual.instructions,
+            notifications: manual.notifications,
+        });
     } catch (error) {
         console.error('STK Push Error:', error.response?.data || error.message);
         res.status(500).json({ message: 'STK Push failed', error: error.response?.data || error.message });
@@ -224,7 +265,7 @@ const mpesaCallback = async (req, res) => {
                     id: mpesaReceiptItem?.Value,
                     status: 'completed',
                     update_time: new Date().toISOString(),
-                    email_address: order.user?.email || '', // simplified
+                    email_address: buyerEmail(order) || '', // guests may have no email; never fabricate one
                 };
                 if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
                 order.paymentStatus = 'PAID';
@@ -233,15 +274,16 @@ const mpesaCallback = async (req, res) => {
                 console.log(`[M-Pesa] Order ${order._id} marked PAID (receipt ${mpesaReceiptItem?.Value || 'n/a'})`);
 
                 // Format Phone Number for SMS (ensure starting with +)
-                const rawPhone = payment.phoneNumber?.toString() || order.shippingAddress?.phone || (order.user && order.user.phone);
+                const rawPhone = payment.phoneNumber?.toString() || buyerPhone(order);
                 if (rawPhone) {
                     let smsPhone = rawPhone.toString().trim();
                     if (smsPhone.startsWith('0')) smsPhone = '+254' + smsPhone.substring(1);
                     else if (smsPhone.startsWith('254')) smsPhone = '+' + smsPhone;
                     else if (!smsPhone.startsWith('+')) smsPhone = '+' + smsPhone;
 
-                    const msg = `Dear customer, your Jeien order ${order._id.toString().slice(-8).toUpperCase()} of KSh ${payment.amount} has been paid successfully. We are now processing it. Thank you!`;
-                    await sendSMS(smsPhone, msg);
+                    const msg = `Dear customer, your Jeien order ${order._id.toString().slice(-8).toUpperCase()} of KSh ${payment.amount} has been paid successfully. Please contact the seller manually to confirm delivery. Thank you!`;
+                    // Fail-soft + skipped when SMS is not configured.
+                    try { await sendSMS(smsPhone, msg); } catch (_) {}
                 }
             }
 
@@ -259,4 +301,41 @@ const mpesaCallback = async (req, res) => {
     }
 };
 
-module.exports = { initiateStkPush, mpesaCallback, parseMpesaTransactionDate };
+// @desc    Payment/order status for buyer polling after STK push
+// @route   GET /api/payments/status/:orderId?phone=...|guestToken=...
+// @access  Owner/admin or guest buyer by phone/token
+const getPaymentStatus = async (req, res) => {
+    try {
+        const order = await Order.findById(req.params.orderId).catch(() => null);
+        if (!order || (!isOwnerOrAdmin(req, order) && !guestAccessOk(order, guestCredentials(req)))) {
+            return res.status(404).json({ message: 'Order not found. Check the order ID and phone number.' });
+        }
+        await reconcileOrder(order);
+        const payments = Payment.findByOrder ? await Payment.findByOrder(order._id).catch(() => []) : [];
+        const latest = payments[0] || null;
+        const manual = await manualContactFor(order);
+        res.json({
+            orderId: order._id,
+            status: order.status,
+            isPaid: Boolean(order.isPaid),
+            paidAt: order.paidAt || null,
+            paymentStatus: order.paymentStatus || (order.isPaid ? 'PAID' : 'PENDING'),
+            invoiceStatus: order.invoiceStatus || (order.isPaid ? 'PAID' : 'PENDING'),
+            totalPrice: order.totalPrice,
+            buyerPhone: buyerPhone(order),
+            latestPayment: latest ? {
+                status: latest.status, amount: latest.amount,
+                phoneNumber: latest.phoneNumber,
+                mpesaReceiptNumber: latest.mpesaReceiptNumber || null,
+            } : null,
+            order: publicOrder(order),
+            sellerContact: manual.sellers,
+            supportContact: manual.support,
+            manualInstructions: manual.manualInstructions,
+            nextSteps: manual.instructions,
+            notifications: manual.notifications,
+        });
+    } catch (e) { res.status(500).json({ message: e.message }); }
+};
+
+module.exports = { initiateStkPush, mpesaCallback, parseMpesaTransactionDate, getPaymentStatus };

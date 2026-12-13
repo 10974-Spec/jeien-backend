@@ -1,8 +1,9 @@
 const sendSMS = async (to, message) => {
     try {
+        // SMS is optional/future config: unconfigured means skip quietly.
+        // Checkout/notifications must never depend on or fail because of SMS.
         if (!process.env.AFRICASTALKING_API_KEY || !process.env.AFRICASTALKING_USERNAME) {
-            console.log(`[SMS SIMULATION] To: ${to} | Message: ${message}`);
-            return;
+            return { skipped: true, reason: 'sms_not_configured' };
         }
 
         const credentials = {
@@ -20,9 +21,11 @@ const sendSMS = async (to, message) => {
 
         await sms.send(options);
         console.log(`SMS sent to ${to}`);
+        return { sent: true };
     } catch (error) {
         console.error('SMS Error:', error);
-        // Don't throw, just log, so process flow isn't interrupted
+        // Fail-soft: never throw into checkout/payment flows.
+        return { skipped: true, reason: 'sms_failed' };
     }
 };
 

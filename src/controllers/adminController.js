@@ -6,6 +6,7 @@ const Message = require('../models/Message');
 const Product = require('../models/Product');
 const sendSMS = require('../utils/sms');
 const { reconcileOrders } = require('../utils/paymentReconciliation');
+const { publicOrder, buyerPhone, buyerName, buyerEmail } = require('../utils/guestCheckout');
 const stripPassword = (u) => { if (!u) return u; const { password, passwordResetToken, ...rest } = u; return rest; };
 
 // ─── USER MANAGEMENT ──────────────────────────────────────────────────────────
@@ -117,7 +118,7 @@ const getAllOrders = async (req, res) => {
     try {
         const orders = await Order.find({});
         await reconcileOrders(orders);
-        res.json(orders);
+        res.json(orders.map(publicOrder));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -140,16 +141,19 @@ const cancelOrder = async (req, res) => {
         await Order.save(order);
 
         if (reasonMessage) {
-            const userId = order.user?._id || order.user;
-            await Message.create({
-                sender: req.user._id,
-                recipient: userId,
-                order: order._id,
-                subject: `Order #${order._id.toString().substring(0, 8)} Cancelled`,
-                content: reasonMessage
-            });
-
-            const userPhone = order.user?.phone;
+            const userId = order.user?._id || (typeof order.user === 'string' ? order.user : null);
+            if (userId) {
+                await Message.create({
+                    sender: req.user._id,
+                    recipient: userId,
+                    order: order._id,
+                    subject: `Order #${order._id.toString().substring(0, 8)} Cancelled`,
+                    content: reasonMessage
+                }).catch(() => {});
+            }
+            // Guest buyers have no inbox/email: SMS only if configured
+            // (fail-soft), otherwise they contact the seller manually.
+            const userPhone = buyerPhone(order);
             if (userPhone) {
                 let smsPhone = userPhone.toString().trim();
                 if (smsPhone.startsWith('0')) smsPhone = '+254' + smsPhone.substring(1);
@@ -160,7 +164,7 @@ const cancelOrder = async (req, res) => {
             }
         }
 
-        res.json(order);
+        res.json(publicOrder(order));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -174,7 +178,13 @@ const updateOrderStatus = async (req, res) => {
         order.status = status;
         if (status === 'paid' && !order.isPaid) { order.isPaid = true; order.paidAt = new Date().toISOString(); }
         const updated = await Order.save(order);
-        res.json(updated);
+        const phone = buyerPhone(order);
+        if (phone && ['paid', 'shipped', 'delivered', 'cancelled'].includes(status)) {
+            try {
+                await sendSMS(phone, `Jeien: order ${String(order._id).slice(-8).toUpperCase()} is now ${status}. Contact the seller manually if you need help.`);
+            } catch (_) { /* SMS optional/fail-soft */ }
+        }
+        res.json(publicOrder(updated));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
@@ -224,10 +234,10 @@ const getReport = async (req, res) => {
         if (type === 'sales') {
             const orders = await Order.find({ isPaid: true });
             data = orders.map(o => ({
-                orderId: o._id, customer: o.user?.name, email: o.user?.email,
+                orderId: o._id, customer: buyerName(o), email: buyerEmail(o), phone: buyerPhone(o),
                 amount: o.totalPrice, status: o.status, paidAt: o.paidAt
             }));
-            fields = ['orderId', 'customer', 'email', 'amount', 'status', 'paidAt'];
+            fields = ['orderId', 'customer', 'email', 'phone', 'amount', 'status', 'paidAt'];
         } else if (type === 'users') {
             const users = await User.find({});
             data = users.map(u => ({ id: u._id, name: u.name, email: u.email, role: u.role, createdAt: u.createdAt }));

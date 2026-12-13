@@ -1,4 +1,5 @@
 const { pool } = require('../config/db');
+const { ensureGuestSchema } = require('../utils/guestCheckout');
 
 const rowToPayment = (row) => {
     if (!row) return null;
@@ -58,15 +59,18 @@ const Payment = {
         return rows.map(row => {
             const pay = rowToPayment(row);
             pay.order = { _id: row.order_id, id: row.order_id, totalPrice: row.order_total_price, status: row.order_status, createdAt: row.order_created_at };
-            pay.user = { _id: row.user_id, id: row.user_id, name: row.user_name, email: row.user_email, phone: row.user_phone };
+            pay.user = row.user_id
+                ? { _id: row.user_id, id: row.user_id, name: row.user_name, email: row.user_email, phone: row.user_phone }
+                : null; // guest payment
             return pay;
         });
     },
     async create(data) {
+        await ensureGuestSchema(pool);
         const { rows } = await pool.query(
             `INSERT INTO payments (order_id, user_id, amount, phone_number, checkout_request_id, merchant_request_id, status)
              VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-            [data.order, data.user, data.amount, data.phoneNumber, data.checkoutRequestID, data.merchantRequestID, data.status || 'pending']
+            [data.order, data.user || null, data.amount, data.phoneNumber, data.checkoutRequestID, data.merchantRequestID, data.status || 'pending']
         );
         return rowToPayment(rows[0]);
     },

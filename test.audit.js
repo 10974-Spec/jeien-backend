@@ -267,7 +267,7 @@ const seedOrder = (over = {}) => {
     const m = new Module('order-model'); m.filename = require.resolve('./src/models/Order');
     const src = require('fs').readFileSync(m.filename, 'utf8');
     const fn = new Function('module', 'exports', 'require', src);
-    fn(m, m.exports, (req) => req.endsWith('config/db') ? { pool: {} } : require(req));
+    fn(m, m.exports, (req) => req.endsWith('config/db') ? { pool: {} } : Module.createRequire(m.filename)(req));
     return m.exports;
   })();
   assert.strictEqual(rowToOrder({ id: '1', is_paid: true, status: 'PENDING', total_price: '10' }).invoiceStatus, 'PAID');
