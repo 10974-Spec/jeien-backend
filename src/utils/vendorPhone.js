@@ -1,4 +1,5 @@
 const { normalizePhone } = require('./vendorOtp');
+const { parseVendorAgreement, VENDOR_AGREEMENT_VERSION } = require('./agreements');
 
 // Phone-only vendor access, as requested: no password and no OTP required.
 // SECURITY: a phone number is an identifier, not proof of ownership. Anyone
@@ -49,7 +50,9 @@ const phoneOnlyVendorLogin = async ({ User, body = {} }) => {
     if (email && await User.findOne({ email })) {
       throw Object.assign(new Error('Email already registered'), { status: 409 });
     }
+    const agreement = parseVendorAgreement(body); // all 6 ticks, before registration completes
     user = await User.create({
+      vendorAgreementVersion: agreement.version, vendorAgreementAcceptedAt: agreement.acceptedAt,
       name: name || storeName || 'Jeien Vendor',
       email,
       password: null,
@@ -64,8 +67,15 @@ const phoneOnlyVendorLogin = async ({ User, body = {} }) => {
     return { user, created: true };
   }
 
-  // Only fill blanks; never let an unverified caller rewrite a profile.
+  // Existing vendor who never accepted (or old version) must tick all 6 now;
+  // acceptance is recorded, product upload stays blocked until then.
   let changed = false;
+  if (user.vendorAgreementVersion !== VENDOR_AGREEMENT_VERSION) {
+    const agreement = parseVendorAgreement(body);
+    user.vendorAgreementVersion = agreement.version;
+    user.vendorAgreementAcceptedAt = agreement.acceptedAt;
+    changed = true;
+  }
   if (!user.storeName && storeName) { user.storeName = storeName; changed = true; }
   if ((!user.name || user.name === 'Jeien Vendor') && name) { user.name = name; changed = true; }
   if (changed && User.save) user = await User.save(user);

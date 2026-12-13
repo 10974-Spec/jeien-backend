@@ -133,7 +133,7 @@ const seedOrder = (over = {}) => {
   assert.strictEqual(r.code, 201); assert.strictEqual(state.users[0].phone, '+254712345678');
   r = await call(auth.registerUser, { body: { name: 'Dup', phone: '254712345678' } });
   assert.strictEqual(r.code, 400, 'same phone in another format is a duplicate');
-  r = await call(auth.registerUser, { body: { name: 'Vend', phone: '+254 712 345 678', role: 'vendor' } });
+  r = await call(auth.registerUser, { body: { name: 'Vend', phone: '+254 712 345 678', role: 'vendor', vendorAgreementAccepted:true, vendorAgreementTicks:[true,true,true,true,true,true] } });
   assert.strictEqual(r.code, 400, 'buyer phone cannot also register as vendor');
   console.log('PASS roles: one phone = one account across formats/roles');
 
@@ -149,7 +149,7 @@ const seedOrder = (over = {}) => {
   reset();
   assert.strictEqual(normalizePhone('0101234567'), '+254101234567');
   assert.strictEqual(normalizePhone('112345678'), '+254112345678');
-  let v = await phoneOnlyVendorLogin({ User: UserStub, body: { phone: '0712345678', name: 'Amina', storeName: 'Amina Shop' } });
+  let v = await phoneOnlyVendorLogin({ User: UserStub, body: { phone: '0712345678', name: 'Amina', storeName: 'Amina Shop', vendorAgreementAccepted:true, vendorAgreementTicks:[true,true,true,true,true,true] } });
   assert.strictEqual(v.created, true); assert.strictEqual(v.user.vendorStatus, 'pending');
   assert.strictEqual(v.user.isVerified, false); assert.strictEqual(v.user.password, null);
   v = await phoneOnlyVendorLogin({ User: UserStub, body: { phone: '254712345678', name: 'Attacker' } });
@@ -173,7 +173,7 @@ const seedOrder = (over = {}) => {
   assert.strictEqual(r.code, 404, 'pending product hidden from public');
   r = await call(products.getProductById, { params: { id: 'prod1' }, user: { _id: 'v1', role: 'vendor' } });
   assert.strictEqual(r.code, 200, 'owner can preview pending product');
-  r = await call(products.createProduct, { user: { _id: 'v1', role: 'vendor' }, files: [], body: { name: 'Hat', price: 100, description: 'd', category: 'Fashion', stock: 3 } });
+  r = await call(products.createProduct, { user: { _id: 'v1', role: 'vendor', vendorAgreementVersion: 'vendor-v3.2' }, files: [], body: { name: 'Hat', price: 100, description: 'd', category: 'Fashion', stock: 3 } });
   assert.strictEqual(r.code, 201); assert.strictEqual(r.body.isApproved, false); assert.strictEqual(r.body.isActive, false);
   const live = seedProduct({ _id: 'prod2' });
   r = await call(products.updateProduct, { params: { id: 'prod2' }, user: { _id: 'v1', role: 'vendor' }, files: [], body: { price: 600 } });
@@ -185,22 +185,22 @@ const seedOrder = (over = {}) => {
   reset(); seedProduct();
   r = await call(orders.addOrderItems, {
     user: { _id: 'buyer1', role: 'user' },
-    body: { orderItems: [{ product: 'prod1', quantity: 2, price: 1 }], shippingPrice: 100, totalPrice: 1, itemsPrice: 2, shippingAddress: { town: 'Nairobi' } },
+    body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 2, price: 1 }], shippingPrice: 100, totalPrice: 1, itemsPrice: 2, shippingAddress: { town: 'Nairobi' } },
   });
   assert.strictEqual(r.code, 201);
   assert.strictEqual(r.body.totalPrice, 1100, 'tampered total ignored: 2×500+100');
   assert.strictEqual(r.body.orderItems[0].price, 500);
-  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { orderItems: [{ product: 'prod1', quantity: 99 }] } });
+  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 99 }] } });
   assert.strictEqual(r.code, 400, 'over-stock rejected');
-  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { orderItems: [{ product: 'prod1', quantity: 1.5 }] } });
+  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 1.5 }] } });
   assert.strictEqual(r.code, 400, 'fractional quantity rejected');
   seedProduct({ _id: 'pend', isApproved: false, isActive: false });
-  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { orderItems: [{ product: 'pend', quantity: 1 }] } });
+  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'pend', quantity: 1 }] } });
   assert.strictEqual(r.code, 400, 'pending product cannot be bought');
   state.settings.set('coupon_SAVE10', JSON.stringify({ code: 'SAVE10', discountType: 'percentage', discountValue: 10, isActive: true }));
-  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { orderItems: [{ product: 'prod1', quantity: 2 }], couponCode: 'save10' } });
+  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 2 }], couponCode: 'save10' } });
   assert.strictEqual(r.code, 201); assert.strictEqual(r.body.totalPrice, 900, 'server-validated coupon');
-  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { orderItems: [{ product: 'prod1', quantity: 1 }], couponCode: 'NOPE' } });
+  r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 1 }], couponCode: 'NOPE' } });
   assert.strictEqual(r.code, 400, 'unknown coupon rejected');
   console.log('PASS checkout: DB pricing, stock/pending/qty guards, coupon server-side');
 

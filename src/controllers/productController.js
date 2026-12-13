@@ -1,5 +1,6 @@
 const Product = require('../models/Product');
 const { buildQuickProduct } = require('../utils/vendorPhone');
+const { VENDOR_AGREEMENT_VERSION, VENDOR_TICKS } = require('../utils/agreements');
 
 // @desc    Fetch all products (public — only approved and active)
 // @route   GET /api/products
@@ -70,6 +71,7 @@ const getProductById = async (req, res) => {
 // @route   POST /api/products
 const createProduct = async (req, res) => {
     try {
+        if (req.user.role === 'vendor' && req.user.vendorAgreementVersion !== VENDOR_AGREEMENT_VERSION) return res.status(403).json({ message: 'Tick all 6 vendor agreement confirmations before uploading products.', code: 'VENDOR_AGREEMENT_REQUIRED', agreementVersion: VENDOR_AGREEMENT_VERSION, ticks: VENDOR_TICKS });
         const { name, price, description, category, stock, originalPrice, sizes, colors, tags, salesType, wholesalePrice, wholesaleMinQty } = req.body;
         if (!name || !String(name).trim() || !description || !String(description).trim() || !category) {
             return res.status(400).json({ message: 'Name, description and category are required' });
@@ -168,6 +170,7 @@ const deleteProduct = async (req, res) => {
 // POST /api/products/quick — seamless vendor upload: photos + name + price + description only.
 // Always pending approval + inactive: hidden from jeien.com until admin approves.
 const quickCreateProduct=async(req,res)=>{try{
+ if(req.user.vendorAgreementVersion!==VENDOR_AGREEMENT_VERSION) return res.status(403).json({message:'Tick all 6 vendor agreement confirmations before uploading products.',code:'VENDOR_AGREEMENT_REQUIRED',agreementVersion:VENDOR_AGREEMENT_VERSION,ticks:VENDOR_TICKS});
  const payload=buildQuickProduct({body:req.body,files:req.files||[],vendorId:req.user._id});
  const product=await Product.create(payload);
  res.status(201).json({...product,readyForJeien:false,status:'pending_approval',message:'Product uploaded — appears on jeien.com after approval'});

@@ -95,7 +95,7 @@ const guestBody = (over = {}) => ({
   orderItems: [{ product: 'prod1', quantity: 2 }],
   phone: '0712345678',
   shippingAddress: { town: 'Nairobi', address: 'Kimathi Street', estate: 'CBD' },
-  shippingPrice: 100,
+  shippingPrice: 100, buyerAgreementAccepted: true, buyerAgreementVersion: 'buyer-v3.2',
   ...over,
 });
 
@@ -153,7 +153,7 @@ const guestBody = (over = {}) => ({
   assert.strictEqual(r.body.shippingAddress.address, 'Kimathi Street, Nairobi');
   r = await call(orders.addOrderItems, {
     body: { orderItems: [{ product: 'prod1', quantity: 1 }],
-      shippingAddress: { phone: '254712345678', town: 'Mombasa' } },
+      shippingAddress: { phone: '254712345678', town: 'Mombasa' }, buyerAgreementAccepted: true },
   });
   assert.strictEqual(r.code, 201, 'phone inside shippingAddress accepted');
   assert.strictEqual(r.body.guestPhone, '+254712345678');
@@ -169,12 +169,12 @@ const guestBody = (over = {}) => ({
   // ---- Auth checkout unchanged: no phone/address/email needed ----
   r = await call(orders.addOrderItems, {
     user: { _id: 'buyer1', role: 'user' },
-    body: { orderItems: [{ product: 'prod1', quantity: 1 }] },
+    body: { orderItems: [{ product: 'prod1', quantity: 1 }], buyerAgreementAccepted: true },
   });
   assert.strictEqual(r.code, 201); assert.strictEqual(r.body.isGuest, false);
   assert.strictEqual(r.body.user, 'buyer1'); assert.ok(!r.body.guestToken);
   assert.match(r.body.manualInstructions, /Contact the seller manually/);
-  console.log('PASS auth checkout: still works with no new required fields');
+  console.log('PASS auth checkout: buyer agreement accepted, no email needed');
 
   // ---- Tracking: phone+id or token; wrong proof = not found ----
   r = await call(orders.trackGuestOrder, { body: { orderId: guestOrder._id, phone: '712345678' } });

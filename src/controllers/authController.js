@@ -9,6 +9,7 @@ const { pool } = require('../config/db');
 const sendSMS = require('../utils/sms');
 const { normalizePhone, hashOtp, generateOtp, verifyOtpHash, OTP_TTL_MS, MAX_ATTEMPTS } = require('../utils/vendorOtp');
 const { phoneOnlyVendorLogin } = require('../utils/vendorPhone');
+const { parseVendorAgreement } = require('../utils/agreements');
 
 // helper to fire-and-forget a notification
 const notify = (type, title, message, data = {}) =>
@@ -65,10 +66,13 @@ const registerUser = async (req, res) => {
             }
         }
 
+        const agreement = userRole === 'vendor' ? parseVendorAgreement(req.body) : null;
         const user = await User.create({
             name: String(name).trim(), email, password: hashedPassword, phone: normalizedPhone,
             role: userRole, storeName, idNumber, storeDescription,
-            vendorStatus: userRole === 'vendor' ? initialVendorStatus : 'pending'
+            vendorStatus: userRole === 'vendor' ? initialVendorStatus : 'pending',
+            vendorAgreementVersion: agreement?.version || null,
+            vendorAgreementAcceptedAt: agreement?.acceptedAt || null,
         });
 
         if (user) {
@@ -293,9 +297,9 @@ const verifyVendorOtp=async(req,res)=>{try{
  }
  if(!user){
    const auto=await Setting.findOne({key:'auto_approve_vendors'}).catch(()=>null);
-   user=await User.create({name:req.body.name||req.body.storeName||'Jeien Vendor',email:req.body.email||null,password:null,phone,role:'vendor',storeName:req.body.storeName||req.body.name||'My Store',storeDescription:req.body.storeDescription||'',vendorStatus:auto&&auto.value===true?'approved':'pending',isVerified:true});
- } else { user.isVerified=true; if(req.body.storeName)user.storeName=req.body.storeName; if(req.body.name)user.name=req.body.name; user=await User.save(user); }
- res.json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,storeName:user.storeName,token:generateToken(user._id),nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description)'});
+   const _ag=parseVendorAgreement(req.body); user=await User.create({vendorAgreementVersion:_ag.version,vendorAgreementAcceptedAt:_ag.acceptedAt,name:req.body.name||req.body.storeName||'Jeien Vendor',email:req.body.email||null,password:null,phone,role:'vendor',storeName:req.body.storeName||req.body.name||'My Store',storeDescription:req.body.storeDescription||'',vendorStatus:auto&&auto.value===true?'approved':'pending',isVerified:true});
+ } else { const _ag2=parseVendorAgreement(req.body); user.vendorAgreementVersion=_ag2.version; user.vendorAgreementAcceptedAt=_ag2.acceptedAt; user.isVerified=true; if(req.body.storeName)user.storeName=req.body.storeName; if(req.body.name)user.name=req.body.name; user=await User.save(user); }
+ res.json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,vendorAgreementVersion:user.vendorAgreementVersion,vendorAgreementAcceptedAt:user.vendorAgreementAcceptedAt,storeName:user.storeName,token:generateToken(user._id),nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description)'});
 }catch(e){res.status(500).json({message:e.message});}};
 
 // POST /api/auth/vendor/phone-login {phone,name?,storeName?,storeDescription?}
@@ -307,7 +311,7 @@ const vendorPhoneLogin=async(req,res)=>{try{
  const {user,created}=await phoneOnlyVendorLogin({User,body:req.body});
  if(created) notify('new_vendor',`New Vendor: ${user.name}`,`${user.phone} registered as a vendor (phone-only, unverified).`,{userId:user._id});
  await ActionLog.create({user:user._id,emailAttempted:user.phone,action:'login_success',status:'success',ipAddress:req.ip||'0.0.0.0',deviceInfo:req.headers['user-agent']||'Unknown Device'}).catch(()=>{});
- res.status(created?201:200).json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,isVerified:user.isVerified,storeName:user.storeName,token:generateToken(user._id),authMethod:'phone_only',created,nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description). Products appear on jeien.com after approval.'});
+ res.status(created?201:200).json({_id:user._id,name:user.name,email:user.email,phone:user.phone,role:user.role,vendorStatus:user.vendorStatus,isVerified:user.isVerified,vendorAgreementVersion:user.vendorAgreementVersion,vendorAgreementAcceptedAt:user.vendorAgreementAcceptedAt,storeName:user.storeName,token:generateToken(user._id),authMethod:'phone_only',created,nextStep:'Upload your first product: POST /api/products/quick (photos, name, price, description). Products appear on jeien.com after approval.'});
 }catch(e){res.status(e.status||500).json({message:e.message});}};
 
 module.exports = { vendorPhoneLogin, requestVendorOtp, verifyVendorOtp, registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword };

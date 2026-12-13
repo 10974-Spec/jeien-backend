@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const { ensureGuestSchema } = require('../utils/guestCheckout');
+const { ensureAgreementSchema } = require('../utils/agreements');
 
 const rowToOrder = (row) => {
     if (!row) return null;
@@ -26,6 +27,8 @@ const rowToOrder = (row) => {
         guestPhone: row.guest_phone || null,
         guestEmail: row.guest_email || null,
         guestTokenHash: row.guest_token_hash || null,
+        buyerAgreementVersion: row.buyer_agreement_version || null,
+        buyerAgreementAcceptedAt: row.buyer_agreement_accepted_at || null,
         // joined user fields (guest fallbacks so admin/vendor views show
         // the buyer phone/name even with no account and no email)
         userName: row.user_name || row.guest_name || null,
@@ -130,14 +133,15 @@ const Order = {
         return attachItems(orders);
     },
     async create(data) {
-        await ensureGuestSchema(pool);
+        await ensureGuestSchema(pool); await ensureAgreementSchema(pool);
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
             const { rows } = await client.query(
                 `INSERT INTO orders (user_id, shipping_address, payment_method, total_price, status,
-                     guest_name, guest_phone, guest_email, guest_token_hash, is_guest)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+                     guest_name, guest_phone, guest_email, guest_token_hash, is_guest,
+                     buyer_agreement_version, buyer_agreement_accepted_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
                 [
                     data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
@@ -145,6 +149,7 @@ const Order = {
                     data.guestName || null, data.guestPhone || null,
                     data.guestEmail || null, data.guestTokenHash || null,
                     Boolean(data.isGuest || !data.user),
+                    data.buyerAgreementVersion || null, data.buyerAgreementAcceptedAt || null,
                 ]
             );
             const order = rowToOrder(rows[0]);
