@@ -193,6 +193,7 @@ const getOrders = async (req, res) => {
 const getVendorOrders = async (req, res) => {
     try {
         const orders = await Order.find({ 'orderItems.vendor': req.user._id });
+        await reconcileOrders(orders);
 
         // Filter each order's items to only this vendor's items
         const filtered = orders.map(order => {
