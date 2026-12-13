@@ -2,7 +2,19 @@ const express = require('express');
 const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const router = express.Router();
-const { registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword, requestVendorOtp, verifyVendorOtp } = require('../controllers/authController');
+const rateLimit = require('express-rate-limit');
+const { registerUser, loginUser, getUserProfile, updateProfile, forgotPassword, resetPassword, requestVendorOtp, verifyVendorOtp, vendorPhoneLogin } = require('../controllers/authController');
+
+// Phone-only vendor login is impersonation-prone by design (number = access),
+// so cap it hard per IP+phone. OTP routes share the same bucket.
+const vendorPhoneLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => `${req.ip}:${String((req.body && req.body.phone) || '').replace(/\D/g, '')}`,
+    message: { message: 'Too many attempts, please try again later.' },
+});
 
 const { protect } = require('../middleware/authMiddleware');
 const generateToken = require('../utils/generateToken');
@@ -37,8 +49,10 @@ if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
 // Standard auth routes
 router.post('/register', registerUser);
 router.post('/login', loginUser);
-router.post('/vendor/request-otp', requestVendorOtp);
-router.post('/vendor/verify-otp', verifyVendorOtp);
+router.post('/vendor/phone-login', vendorPhoneLimiter, vendorPhoneLogin);
+router.post('/vendor/phone', vendorPhoneLimiter, vendorPhoneLogin);
+router.post('/vendor/request-otp', vendorPhoneLimiter, requestVendorOtp);
+router.post('/vendor/verify-otp', vendorPhoneLimiter, verifyVendorOtp);
 router.get('/profile', protect, getUserProfile);
 router.put('/profile', protect, updateProfile);
 router.post('/forgot-password', forgotPassword);
