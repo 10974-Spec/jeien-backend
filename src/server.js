@@ -67,6 +67,7 @@ const uploadRoutes = require('./routes/uploadRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
 const bannerRoutes = require('./routes/bannerRoutes');
 const disputeRoutes = require('./routes/disputeRoutes');
+const sitemapRoutes = require('./routes/sitemapRoutes');
 
 app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/products', productRoutes);
@@ -81,6 +82,7 @@ app.use('/api/settings', settingRoutes);
 app.use('/api/banners', bannerRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/disputes', disputeRoutes);
+app.use('/api', sitemapRoutes);
 
 // Health Check
 app.get('/', (req, res) => {

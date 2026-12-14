@@ -22,6 +22,7 @@ const rowToProduct = (row) => {
         isFeatured: row.is_featured,
         rating: parseFloat(row.rating || 0),
         reviewsCount: row.reviews_count,
+        reviewCount: row.reviews_count,
         createdAt: row.created_at, updatedAt: row.updated_at,
         // vendor join fields (if populated)
         vendorName: row.vendor_name,
@@ -84,8 +85,11 @@ const Product = {
             query += ` AND p.vendor_id = $${values.length}`;
         }
         if (filter.category) {
-            values.push(filter.category);
-            query += ` AND p.category = $${values.length}`;
+            // Match category by name or slug, case/plural-insensitive-ish:
+            // 'phones', 'Phone' and 'Phones' all find category 'Phones'.
+            values.push(String(filter.category).replace(/-/g, ' '));
+            const ci = values.length;
+            query += ` AND (LOWER(p.category) = LOWER($${ci}) OR LOWER(REPLACE(p.category,' ','-')) = LOWER(REPLACE($${ci},' ','-')) OR LOWER(p.category) = LOWER($${ci}) || 's' OR LOWER(p.category) || 's' = LOWER($${ci}))`;
         }
         if (filter.salesType) {
             if (typeof filter.salesType === 'object' && filter.salesType.$in) {
@@ -102,7 +106,7 @@ const Product = {
             if (term) {
                 values.push(`%${term}%`);
                 const idx = values.length;
-                query += ` AND (p.name ILIKE $${idx} OR p.description ILIKE $${idx} OR p.category ILIKE $${idx} OR $${idx} ILIKE ANY(p.tags))`;
+                query += ` AND (p.name ILIKE $${idx} OR p.description ILIKE $${idx} OR p.category ILIKE $${idx} OR EXISTS (SELECT 1 FROM unnest(COALESCE(p.tags, ARRAY[]::text[])) AS tag WHERE tag ILIKE $${idx}))`;
             }
         }
 

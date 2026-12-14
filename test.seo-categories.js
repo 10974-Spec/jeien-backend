@@ -1,0 +1,13 @@
+const assert = require('assert');
+const { dedupeCategories, normalizeKey, slugify } = require('./src/utils/categories');
+const fs = require('fs');
+assert.strictEqual(normalizeKey('Phones'), normalizeKey('phone'));
+assert.strictEqual(slugify('Home & Living'), 'home-and-living');
+const out = dedupeCategories([{name:'Phones',slug:'phones'},{name:'phone',slug:'phone',image:'x.jpg'},{name:'Kitchen'}]);
+assert.strictEqual(out.length, 2);
+assert.strictEqual(out.find(c=>c.name==='phone').image, 'x.jpg');
+const product = fs.readFileSync('src/models/Product.js','utf8');
+assert.ok(product.includes('unnest'), 'tag search uses unnest');
+assert.ok(product.includes('reviewCount'), 'reviewCount alias');
+assert.ok(fs.readFileSync('src/routes/sitemapRoutes.js','utf8').includes('/sitemap.xml'));
+console.log('seo-categories tests passed');
