@@ -10,3 +10,5 @@
 - Track: POST /api/orders/track {orderId, phone|guestToken}; GET /api/orders/track/:id?phone=|guestToken=; GET /api/orders/:id?phone=|guestToken=; GET /api/orders/:id/invoice?phone=|guestToken=&format=json (PDF without format); PUT /api/orders/:id/complete {phone|guestToken}.
 - Guest payment: POST /api/payments/stkpush {orderId, phone} (STK to checkout phone; phoneNumber optional; different number needs guestToken); GET /api/payments/status/:orderId?phone=|guestToken=.
 - Manual contact config: settings seller_phone / seller_whatsapp / manual_payment_instructions / support_phone, or env SELLER_PHONE / SELLER_WHATSAPP / SUPPORT_PHONE / MANUAL_PAYMENT_INSTRUCTIONS. Vendor phone from order items is the default seller contact. Placeholder +254700000000 is treated as unconfigured.
+## 2026-12-14 SEO/categories
+- Categories deduped by normalized name/slug (image preferred, ?all=1 raw), create rejects normalized dupes + auto-slug; product category match name/slug/plural, tag search fixed (unnest), reviewCount alias; dynamic GET /api/sitemap.xml. Test: node test.seo-categories.js.

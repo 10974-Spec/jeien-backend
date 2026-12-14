@@ -1,5 +1,6 @@
 const Category = require('../models/Category');
 const { pool } = require('../config/db');
+const { dedupeCategories, normalizeKey, slugify } = require('../utils/categories');
 
 // @desc    Get all categories
 // @route   GET /api/categories
@@ -7,7 +8,8 @@ const { pool } = require('../config/db');
 const getCategories = async (req, res) => {
     try {
         const categories = await Category.find({});
-        res.json(categories);
+        // Shoppers/admin see one entry per normalized category (case/plural/slug dupes collapsed, image preferred).
+        res.json(req.query.all === '1' ? categories : dedupeCategories(categories));
     } catch (error) {
         res.status(500).json({ message: 'Server Error' });
     }
@@ -34,16 +36,15 @@ const getCategoryById = async (req, res) => {
 // @access  Private/Admin
 const createCategory = async (req, res) => {
     try {
-        const { name, slug, image, isActive, parentCategory } = req.body;
-
-        // Check for duplicate name or slug
-        const nameCheck = await Category.findOne({ name });
-        const slugCheck = await Category.findOne({ slug });
-        if (nameCheck || slugCheck) {
+        const { name, image, isActive, parentCategory } = req.body;
+        const slug = slugify(req.body.slug || name || '');
+        if (!name || !slug) return res.status(400).json({ message: 'Category name is required' });
+        const existing = await Category.find({});
+        const key = normalizeKey(slug);
+        if (existing.some((c) => normalizeKey(c.slug || c.name) === key || normalizeKey(c.name) === normalizeKey(name))) {
             return res.status(400).json({ message: 'Category with this name or slug already exists' });
         }
-
-        const categoryData = { name, slug, image, isActive, parentCategory: parentCategory || null };
+        const categoryData = { name: String(name).trim(), slug, image, isActive, parentCategory: parentCategory || null };
         const category = await Category.create(categoryData);
         res.status(201).json(category);
     } catch (error) {
