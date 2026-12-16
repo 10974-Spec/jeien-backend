@@ -10,8 +10,6 @@ const rowToZone = (row) => {
         name: row.name,
         areas: row.areas,
         baseRate: parseFloat(row.base_rate || 0),
-        freeAbove: row.free_above === null || row.free_above === undefined
-            ? null : parseFloat(row.free_above),
         isActive: row.is_active !== false,
         vendorId: row.vendor_id || null,
         vendorName: row.vendor_name || null,
@@ -89,14 +87,23 @@ const ShippingZone = {
             activeOnly: true,
         });
     },
+    async findByOwnerAndName(vendorId, name) {
+        const zones = await this.find({ vendorId: vendorId || null });
+        const want = String(name || '').trim().toLowerCase();
+        return zones.find((z) => String(z.name).trim().toLowerCase() === want) || null;
+    },
     async create(data) {
+        // Duplicate name for same owner: update the existing zone
+        // instead of erroring / creating a second copy.
+        const existing = await this.findByOwnerAndName(data.vendorId || null, data.name);
+        if (existing) return this.findByIdAndUpdate(existing.id, data);
         await ensureShippingZoneSchema(pool);
         const { rows } = await pool.query(
-            `INSERT INTO shipping_zones (vendor_id, name, areas, base_rate, free_above, is_active)
-             VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+            `INSERT INTO shipping_zones (vendor_id, name, areas, base_rate, is_active)
+             VALUES ($1,$2,$3,$4,$5) RETURNING *`,
             [data.vendorId || null, data.name, data.areas,
                 data.baseRate ?? data.rate ?? data.fee ?? 0,
-                data.freeAbove ?? null, data.isActive !== false]
+                data.isActive !== false]
         );
         // Re-read joined so the owner name/store ride along.
         return (await this.findById(rows[0].id)) || rowToZone(rows[0]);
@@ -109,7 +116,7 @@ const ShippingZone = {
         const colMap = {
             name: 'name', areas: 'areas', regions: 'areas',
             baseRate: 'base_rate', rate: 'base_rate', fee: 'base_rate',
-            freeAbove: 'free_above', isActive: 'is_active', active: 'is_active',
+isActive: 'is_active', active: 'is_active',
             vendorId: 'vendor_id',
         };
         const sets = [];

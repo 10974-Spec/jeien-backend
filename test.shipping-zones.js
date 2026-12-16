@@ -48,7 +48,7 @@ const ShippingZoneStub = {
     }),
     create: async (data) => {
         const z = {
-            id: `zone${++state.seq}`, freeAbove: null, isActive: true,
+            id: `zone${++state.seq}`, isActive: true,
             vendorName: null, vendorStoreName: null, ...data,
         };
         state.zones.push(z);
@@ -166,7 +166,7 @@ const call = async (handler, req) => {
 const seedZone = (over = {}) => {
     const z = {
         id: `zone${++state.seq}`, name: 'Nairobi CBD', areas: 'Nairobi CBD',
-        baseRate: 200, freeAbove: null, isActive: true, vendorId: null,
+        baseRate: 200, isActive: true, vendorId: null,
         vendorName: null, vendorStoreName: null, ...over,
     };
     state.zones.push(z);
@@ -209,7 +209,7 @@ const loadModel = (rel) => {
         parseShippingZoneInput({ name: ' CBD ', regions: ['CBD', 'Upper Hill'], rate: '200' }).value,
         { name: 'CBD', areas: 'CBD, Upper Hill', baseRate: 200, isActive: true });
     assert.strictEqual(parseShippingZoneInput({ areas: 'CBD', fee: 200 }).ok, false, 'name required');
-    assert.strictEqual(parseShippingZoneInput({ name: 'X', fee: 200 }).ok, false, 'areas required');
+    assert.strictEqual(parseShippingZoneInput({ name: 'Nairobi CBD', areas: '', fee: 200, isActive: false }).value.areas, 'Nairobi CBD', 'blank areas default to zone name');
     assert.strictEqual(parseShippingZoneInput({ name: 'X', areas: 'Y', fee: -1 }).ok, false);
     assert.strictEqual(parseShippingZoneInput({ name: 'X', areas: 'Y', fee: 100001 }).ok, false);
     assert.strictEqual(parseShippingZoneInput({ name: 'X', areas: 'Y', fee: 0 }).value.baseRate, 0);
