@@ -2,6 +2,7 @@ const { pool } = require('../config/db');
 const { ensureGuestSchema } = require('../utils/guestCheckout');
 const { ensureAgreementSchema } = require('../utils/agreements');
 const { ensureDeliverySchema, round2 } = require('../utils/delivery');
+const { ensureShippingZoneSchema, orderShippingZone, selectionsFromBreakdown } = require('../utils/shippingZones');
 
 const rowToOrder = (row) => {
     if (!row) return null;
@@ -35,9 +36,29 @@ const rowToOrder = (row) => {
         balanceDue: isPaid ? 0 : round2(Math.max(0, totalPrice - amountPaid)),
         deliveryFeePaid,
         deliveryPaidAt: row.delivery_paid_at || null,
+        // delivery_distance_km stores km beyond Nairobi CBD.
         deliveryDistanceKm: parseFloat(row.delivery_distance_km || 0),
+        deliveryDistanceBeyondCbdKm: parseFloat(row.delivery_distance_km || 0),
         deliveryVolumeLitres: parseFloat(row.delivery_volume_litres || 0),
+        deliveryWeightKg: parseFloat(row.delivery_weight_kg || 0),
+        deliveryAdjustmentKsh: parseFloat(row.delivery_adjustment_ksh || 0),
+        deliveryAdjustmentNote: row.delivery_adjustment_note || null,
+        deliveryMinimumFee: 200,
+        deliveryMinimumAdjustment: (Array.isArray(row.delivery_breakdown)
+            ? row.delivery_breakdown : [])
+            .reduce((sum, b) => sum + (Number(b?.minimumAdjustment) || 0), 0),
         deliveryBreakdown: Array.isArray(row.delivery_breakdown) ? row.delivery_breakdown : [],
+        // Shipping-zone snapshot (name/areas survive zone deletion).
+        shippingZoneId: row.shipping_zone_id || null,
+        shippingZoneName: row.shipping_zone_name || null,
+        shippingZoneAreas: row.shipping_zone_areas || null,
+        shippingZoneRegions: row.shipping_zone_areas || null,
+        shippingZone: orderShippingZone({
+            shippingZoneId: row.shipping_zone_id || null,
+            shippingZoneName: row.shipping_zone_name || null,
+            shippingZoneAreas: row.shipping_zone_areas || null,
+        }),
+        shippingZoneSelections: selectionsFromBreakdown(row.delivery_breakdown),
         isPaid: row.is_paid,
         paidAt: row.paid_at,
         // Invoice truth is is_paid: paid+pending reads 'paid', and an unpaid
@@ -111,7 +132,7 @@ async function attachItems(orders, populateProduct = false, populateVendor = fal
 
 const Order = {
     async findById(id, opts = {}) {
-        await ensureDeliverySchema(pool);
+        await ensureDeliverySchema(pool); await ensureShippingZoneSchema(pool);
         const { rows } = await pool.query(
             `SELECT o.*, u.name AS user_name, u.email AS user_email, u.phone AS user_phone
              FROM orders o LEFT JOIN users u ON o.user_id = u.id
@@ -128,7 +149,7 @@ const Order = {
         return withItems;
     },
     async find(filter = {}) {
-        await ensureDeliverySchema(pool);
+        await ensureDeliverySchema(pool); await ensureShippingZoneSchema(pool);
         let query = `SELECT o.*, u.name AS user_name, u.email AS user_email, u.phone AS user_phone
                      FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE 1=1`;
         const values = [];
@@ -161,7 +182,7 @@ const Order = {
         return attachItems(orders);
     },
     async create(data) {
-        await ensureGuestSchema(pool); await ensureAgreementSchema(pool); await ensureDeliverySchema(pool);
+        await ensureGuestSchema(pool); await ensureAgreementSchema(pool); await ensureDeliverySchema(pool); await ensureShippingZoneSchema(pool);
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
@@ -171,8 +192,10 @@ const Order = {
                      buyer_agreement_version, buyer_agreement_accepted_at,
                      items_price, shipping_price, tax_price, discount, amount_paid,
                      delivery_fee_paid, delivery_paid_at,
-                     delivery_distance_km, delivery_volume_litres, delivery_breakdown)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) RETURNING *`,
+                     delivery_distance_km, delivery_volume_litres, delivery_breakdown,
+                     shipping_zone_id, shipping_zone_name, shipping_zone_areas,
+                     delivery_weight_kg, delivery_adjustment_ksh, delivery_adjustment_note)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28) RETURNING *`,
                 [
                     data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
@@ -188,6 +211,12 @@ const Order = {
                     Boolean(data.deliveryFeePaid), data.deliveryPaidAt || null,
                     data.deliveryDistanceKm || 0, data.deliveryVolumeLitres || 0,
                     JSON.stringify(data.deliveryBreakdown || []),
+                    data.shippingZoneId || null,
+                    data.shippingZoneName || null,
+                    data.shippingZoneAreas ?? data.shippingZoneRegions ?? null,
+                    data.deliveryWeightKg || 0,
+                    data.deliveryAdjustmentKsh || 0,
+                    data.deliveryAdjustmentNote || null,
                 ]
             );
             const order = rowToOrder(rows[0]);
@@ -209,7 +238,7 @@ const Order = {
         }
     },
     async save(order) {
-        await ensureDeliverySchema(pool);
+        await ensureDeliverySchema(pool); await ensureShippingZoneSchema(pool);
         const shippingPrice = order.shippingPrice ?? order.deliveryFee ?? 0;
         const { rows } = await pool.query(
             `UPDATE orders SET payment_method=$1, payment_result=$2, total_price=$3,
@@ -217,8 +246,11 @@ const Order = {
              items_price=$7, shipping_price=$8, tax_price=$9, discount=$10,
              amount_paid=$11, delivery_fee_paid=$12, delivery_paid_at=$13,
              delivery_distance_km=$14, delivery_volume_litres=$15, delivery_breakdown=$16,
+             shipping_zone_id=$17, shipping_zone_name=$18, shipping_zone_areas=$19,
+             delivery_weight_kg=$20, delivery_adjustment_ksh=$21,
+             delivery_adjustment_note=$22,
              updated_at=NOW()
-             WHERE id=$17 RETURNING *`,
+             WHERE id=$23 RETURNING *`,
             [
                 order.paymentMethod, JSON.stringify(order.paymentResult || {}),
                 order.totalPrice, order.isPaid || false, order.paidAt || null,
@@ -229,6 +261,12 @@ const Order = {
                 order.deliveryPaidAt || null,
                 order.deliveryDistanceKm || 0, order.deliveryVolumeLitres || 0,
                 JSON.stringify(order.deliveryBreakdown || []),
+                order.shippingZoneId || null,
+                order.shippingZoneName || null,
+                order.shippingZoneAreas ?? order.shippingZoneRegions ?? null,
+                order.deliveryWeightKg || 0,
+                order.deliveryAdjustmentKsh || 0,
+                order.deliveryAdjustmentNote || null,
                 order._id,
             ]
         );

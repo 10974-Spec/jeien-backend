@@ -62,6 +62,7 @@ router.route('/shipping-zones')
 
 router.route('/shipping-zones/:id')
     .put(updateShippingZone)
+    .patch(updateShippingZone)
     .delete(deleteShippingZone);
 
 module.exports = router;

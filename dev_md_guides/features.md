@@ -18,3 +18,7 @@
 - POST /api/payments/stkpush: Cash on Delivery orders charge only the delivery fee upfront (purpose 'delivery', balance cash on delivery); others charge total (purpose 'full'). Zero-fee COD -> 400, skip STK.
 - GET /api/orders/:id/order-form?format=json|PDF: order form separate from invoice (amountPaidUpfront, balanceDueOnDelivery). Invoice JSON/PDF show Subtotal/Delivery fee (vendor)/Total/Amount paid/Balance due.
 - PUT /api/orders/:id/deliver: COD allowed once delivery fee paid upfront (or zero fee); marks paid with amountPaid=totalPrice.
+## 2026-12-16 shipping zones + Nairobi CBD minimum
+- GET /api/vendors/shipping-zones?vendorIds=a,b -> {zones, platformZones, vendorZones/byVendor, vendorIds} active only. Vendor: GET/POST /api/vendors/me/shipping-zones {name, areas|regions, baseRate|rate|fee 0..100000, freeAbove?, isActive?}, PUT/PATCH/DELETE /:id (own only). Admin: /api/admin/shipping-zones CRUD + {vendorId|null} owner.
+- POST /api/orders += shippingZoneSelections [{vendorId, zoneId}] | shippingZoneId, deliveryDistanceBeyondCbdKm, deliveryWeightKg?, deliveryAdjustmentKsh? (>=0), deliveryAdjustmentNote?. Response/order/invoice += shippingZoneId/Name/Areas/Regions, shippingZone, shippingZoneSelections, deliveryDistanceBeyondCbdKm, deliveryWeightKg, deliveryAdjustmentKsh/Note, deliveryMinimumFee/Adjustment. Minimum delivery fee KSh 200/order.
+- Products += weightKg (create/update/quick/admin), exposed on product payloads.

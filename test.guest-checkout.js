@@ -110,7 +110,7 @@ const guestBody = (over = {}) => ({
   assert.strictEqual(r.body.guestPhone, '+254712345678');
   assert.strictEqual(r.body.guestEmail, null, 'no email stored, none fabricated');
   assert.strictEqual(r.body.guest.email, null);
-  assert.strictEqual(r.body.totalPrice, 1100, 'server total 2x500 + vendor delivery fee 100 (client shippingPrice ignored)');
+  assert.strictEqual(r.body.totalPrice, 1200, 'server total 2x500 + KSh 200 Nairobi CBD minimum delivery fee (vendor base 100 topped up; client shippingPrice ignored)');
   assert.ok(r.body.guestToken && r.body.guestToken.length >= 32, 'tracking token returned once');
   assert.ok(!('guestTokenHash' in r.body), 'token hash never leaves the API');
   assert.strictEqual(r.body.tracking.phone, '+254712345678');
@@ -207,7 +207,7 @@ const guestBody = (over = {}) => ({
   assert.strictEqual(r.body.invoiceStatus, 'PENDING');
   assert.strictEqual(r.body.buyer.phone, '+254712345678');
   assert.strictEqual(r.body.buyer.email, null);
-  assert.strictEqual(r.body.balanceDue, 1100);
+  assert.strictEqual(r.body.balanceDue, 1200);
   assert.match(r.body.manualInstructions, /Contact the seller manually/);
   r = await call(orders.getOrderInvoice, { params: { id: guestOrder._id }, query: { format: 'json' } });
   assert.strictEqual(r.code, 401, 'invoice needs owner/guest proof');
@@ -233,7 +233,7 @@ const guestBody = (over = {}) => ({
   r = await call(payments.initiateStkPush, { body: { orderId: ord._id, phone: '0712345678' } });
   assert.strictEqual(r.code, 200, JSON.stringify(r.body));
   assert.strictEqual(state.axiosCalls[0].data.PartyA, '254712345678', 'STK to buyer checkout phone');
-  assert.strictEqual(state.axiosCalls[0].data.Amount, 1100);
+  assert.strictEqual(state.axiosCalls[0].data.Amount, 1200);
   assert.strictEqual(state.payments[0].user, null, 'guest payment has no account');
   assert.match(r.body.manualInstructions, /Contact the seller manually/);
   r = await call(payments.initiateStkPush, { body: { orderId: ord._id, phoneNumber: '0799999999' } });
@@ -255,7 +255,7 @@ const guestBody = (over = {}) => ({
   r = await call(payments.mpesaCallback, { body: { Body: { stkCallback: {
     MerchantRequestID: 'm1', CheckoutRequestID: pay.checkoutRequestID, ResultCode: 0, ResultDesc: 'ok',
     CallbackMetadata: { Item: [
-      { Name: 'Amount', Value: 1100 },
+      { Name: 'Amount', Value: 1200 },
       { Name: 'MpesaReceiptNumber', Value: 'MOCKGUEST1' },
       { Name: 'PhoneNumber', Value: 254712345678 },
     ] },
