@@ -159,6 +159,8 @@ const getUserProfile = async (req, res) => {
             phone: user.phone, isVerified: user.isVerified,
             storeName: user.storeName, storeDescription: user.storeDescription,
             deliveryFee: user.deliveryFee ?? null,
+            deliveryFeePerKm: user.deliveryFeePerKm ?? null,
+            deliveryFeePerLitre: user.deliveryFeePerLitre ?? null,
             vendorStatus: user.vendorStatus, profileImage: user.profileImage,
         });
     } else {
@@ -174,7 +176,7 @@ const updateProfile = async (req, res) => {
         const user = await User.findById(req.user._id);
         if (!user) return res.status(404).json({ message: 'User not found' });
 
-        const { name, phone, storeName, storeDescription, profileImage, deliveryFee } = req.body;
+        const { name, phone, storeName, storeDescription, profileImage, deliveryFee, deliveryFeePerKm, deliveryFeePerLitre } = req.body;
         if (name !== undefined) user.name = name;
         if (phone !== undefined) {
             const normalizedPhone = normalizePhone(phone);
@@ -200,12 +202,28 @@ const updateProfile = async (req, res) => {
             }
             if (user.role === 'vendor') user.deliveryFee = parsed.value;
         }
+        // Manual delivery rates by distance/volume, filled by the vendor
+        // (admins fill the platform fallback in Shipping settings).
+        for (const [field, value, label] of [
+            ['deliveryFeePerKm', deliveryFeePerKm, 'Delivery fee per km'],
+            ['deliveryFeePerLitre', deliveryFeePerLitre, 'Delivery fee per litre'],
+        ]) {
+            if (value !== undefined) {
+                const parsed = parseDeliveryFee(value);
+                if (!parsed.ok) {
+                    return res.status(400).json({ message: `${label} must be a number between 0 and ${MAX_DELIVERY_FEE}` });
+                }
+                if (user.role === 'vendor') user[field] = parsed.value;
+            }
+        }
 
         const saved = await User.save(user);
         res.json({
             _id: saved._id, name: saved.name, email: saved.email, role: saved.role,
             phone: saved.phone, storeName: saved.storeName, storeDescription: saved.storeDescription,
             deliveryFee: saved.deliveryFee ?? null,
+            deliveryFeePerKm: saved.deliveryFeePerKm ?? null,
+            deliveryFeePerLitre: saved.deliveryFeePerLitre ?? null,
             profileImage: saved.profileImage, token: generateToken(saved._id),
         });
     } catch (err) {

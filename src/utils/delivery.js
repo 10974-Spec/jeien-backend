@@ -13,6 +13,8 @@
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 
 const MAX_DELIVERY_FEE = 100000;
+const MAX_DISTANCE_KM = 2000;
+const MAX_VOLUME_LITRES = 100000;
 
 // Validate a vendor-supplied delivery fee. null/'' clears the fee (fall
 // back to the flat-rate setting). Returns { ok, value }.
@@ -51,6 +53,83 @@ const computeDeliveryFee = (vendorFees, flatRate) => {
         }
     }
     return round2(total);
+};
+
+// Manual delivery space: the vendor (or admin fallback) manually fills
+// the rates — base fee + fee per km + fee per litre of product volume —
+// and the buyer manually fills the delivery distance at checkout. The
+// product volume comes from each product's volumeLitres x quantity; when
+// no product carries a volume the buyer may fill the total volume by
+// hand. The fee is always recomputed server-side from these inputs; a
+// client-sent fee/shippingPrice is never trusted.
+const parseDeliveryInput = (body = {}) => {
+    const d = body.delivery && typeof body.delivery === 'object' ? body.delivery : {};
+    const rawDistance = body.deliveryDistanceKm ?? body.distanceKm ?? d.distanceKm ?? d.deliveryDistanceKm;
+    const rawVolume = body.deliveryVolumeLitres ?? body.volumeLitres ?? body.productVolumeLitres
+        ?? d.volumeLitres ?? d.deliveryVolumeLitres;
+    const distanceKm = rawDistance === undefined || rawDistance === null || rawDistance === '' ? 0 : Number(rawDistance);
+    const manualVolumeLitres = rawVolume === undefined || rawVolume === null || rawVolume === '' ? 0 : Number(rawVolume);
+    if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > MAX_DISTANCE_KM) {
+        return { ok: false, message: `Delivery distance must be between 0 and ${MAX_DISTANCE_KM} km` };
+    }
+    if (!Number.isFinite(manualVolumeLitres) || manualVolumeLitres < 0 || manualVolumeLitres > MAX_VOLUME_LITRES) {
+        return { ok: false, message: `Product volume must be between 0 and ${MAX_VOLUME_LITRES} litres` };
+    }
+    return { ok: true, distanceKm: round2(distanceKm), manualVolumeLitres: round2(manualVolumeLitres) };
+};
+
+const rateOr = (value, fallback) => {
+    if (value === null || value === undefined || value === '') {
+        const f = Number(fallback);
+        return Number.isFinite(f) && f > 0 ? f : 0;
+    }
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+};
+
+// vendors: [{ vendorId, storeName, baseFee, feePerKm, feePerLitre,
+//             volumeLitres (from products), quantity }]
+// fallback: { baseFee, feePerKm, feePerLitre } admin rates for vendors
+// who have not manually filled their own.
+const computeDeliveryQuote = ({ vendors = [], distanceKm = 0, manualVolumeLitres = 0, fallback = {} } = {}) => {
+    const distance = Math.max(0, Number(distanceKm) || 0);
+    const productVolume = vendors.reduce((sum, v) => sum + Math.max(0, Number(v.volumeLitres) || 0), 0);
+    const manualVolume = Math.max(0, Number(manualVolumeLitres) || 0);
+    const totalQuantity = vendors.reduce((sum, v) => sum + Math.max(0, Number(v.quantity) || 0), 0);
+    const breakdown = vendors.map((v) => {
+        // Product volumes win; a hand-filled total is only used when no
+        // product carries a volume, split across vendors by quantity.
+        const volumeLitres = productVolume > 0
+            ? Math.max(0, Number(v.volumeLitres) || 0)
+            : (totalQuantity > 0
+                ? manualVolume * Math.max(0, Number(v.quantity) || 0) / totalQuantity
+                : manualVolume / Math.max(1, vendors.length));
+        const baseFee = rateOr(v.baseFee, fallback.baseFee);
+        const feePerKm = rateOr(v.feePerKm, fallback.feePerKm);
+        const feePerLitre = rateOr(v.feePerLitre, fallback.feePerLitre);
+        const distanceFee = round2(feePerKm * distance);
+        const volumeFee = round2(feePerLitre * volumeLitres);
+        return {
+            vendorId: v.vendorId || null,
+            storeName: v.storeName || null,
+            baseFee: round2(baseFee),
+            feePerKm: round2(feePerKm),
+            feePerLitre: round2(feePerLitre),
+            distanceKm: round2(distance),
+            volumeLitres: round2(volumeLitres),
+            distanceFee,
+            volumeFee,
+            fee: round2(baseFee + distanceFee + volumeFee),
+        };
+    });
+    return {
+        total: round2(breakdown.reduce((sum, b) => sum + b.fee, 0)),
+        distanceKm: round2(distance),
+        volumeLitres: round2(productVolume > 0 ? productVolume : manualVolume),
+        productVolumeLitres: round2(productVolume),
+        manualVolumeLitres: round2(manualVolume),
+        breakdown,
+    };
 };
 
 const orderDeliveryFee = (order) => {
@@ -123,6 +202,12 @@ const applyPaymentToOrder = (order, payment, paidAmount, nowIso = new Date().toI
 // total - shipping for them.
 const DELIVERY_SCHEMA_SQL = [
     'ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12,2)',
+    'ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee_per_km NUMERIC(12,2)',
+    'ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee_per_litre NUMERIC(12,2)',
+    'ALTER TABLE products ADD COLUMN IF NOT EXISTS volume_litres NUMERIC(12,3) DEFAULT 0',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(12,2) DEFAULT 0',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_volume_litres NUMERIC(12,3) DEFAULT 0',
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_breakdown JSONB DEFAULT '[]'", 
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_price NUMERIC(12,2)',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_price NUMERIC(12,2) DEFAULT 0',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS tax_price NUMERIC(12,2) DEFAULT 0',
@@ -150,6 +235,10 @@ module.exports = {
     round2,
     MAX_DELIVERY_FEE,
     parseDeliveryFee,
+    parseDeliveryInput,
+    computeDeliveryQuote,
+    MAX_DISTANCE_KM,
+    MAX_VOLUME_LITRES,
     isCashOnDelivery,
     computeDeliveryFee,
     orderDeliveryFee,

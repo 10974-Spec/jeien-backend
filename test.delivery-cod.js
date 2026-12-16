@@ -100,7 +100,7 @@ const auth = require('./src/controllers/authController');
 const { createReconciler } = require('./src/utils/paymentReconciliation');
 const { createDarajaHttp, describeDarajaError, formatDarajaError } = require('./src/utils/darajaHttp');
 const {
-    computeDeliveryFee, parseDeliveryFee, isCashOnDelivery, MAX_DELIVERY_FEE,
+    computeDeliveryFee, computeDeliveryQuote, parseDeliveryInput, parseDeliveryFee, isCashOnDelivery, MAX_DELIVERY_FEE,
     ensureDeliverySchema, DELIVERY_SCHEMA_SQL,
 } = require('./src/utils/delivery');
 const { startKeepAlive, resolveKeepAliveUrl } = require('./src/utils/keepAlive');
@@ -248,7 +248,37 @@ const loadModel = (rel) => {
         const badPool = { query: async () => { throw new Error('permission denied'); } };
         await ensureDeliverySchema(badPool); // must resolve, not throw
     }
+    // Manual delivery space: base + per-km x distance + per-litre x volume.
+    {
+        const q = computeDeliveryQuote({
+            vendors: [{ vendorId: 'v1', storeName: 'Amina Shop', baseFee: 100, feePerKm: 20, feePerLitre: 5, volumeLitres: 40, quantity: 2 }],
+            distanceKm: 10, manualVolumeLitres: 999,
+            fallback: { baseFee: 150, feePerKm: 30, feePerLitre: 9 },
+        });
+        assert.strictEqual(q.total, 500, '100 base + 20x10km + 5x40L product volume (manual ignored)');
+        assert.strictEqual(q.volumeLitres, 40);
+        assert.strictEqual(q.breakdown[0].distanceFee, 200);
+        assert.strictEqual(q.breakdown[0].volumeFee, 200);
+        const manual = computeDeliveryQuote({
+            vendors: [
+                { vendorId: 'v1', baseFee: null, feePerKm: null, feePerLitre: null, volumeLitres: 0, quantity: 3 },
+                { vendorId: 'v2', baseFee: 0, feePerKm: 10, feePerLitre: 2, volumeLitres: 0, quantity: 1 },
+            ],
+            distanceKm: 5, manualVolumeLitres: 40,
+            fallback: { baseFee: 150, feePerKm: 30, feePerLitre: 9 },
+        });
+        // v1 fallback: 150 + 30x5 + 9x30L share = 570; v2: 0 + 10x5 + 2x10L = 70.
+        assert.strictEqual(manual.total, 640, 'admin fallback rates + manual volume split by quantity');
+        assert.deepStrictEqual(parseDeliveryInput({ deliveryDistanceKm: '12.5', deliveryVolumeLitres: 30 }),
+            { ok: true, distanceKm: 12.5, manualVolumeLitres: 30 });
+        assert.strictEqual(parseDeliveryInput({ deliveryDistanceKm: -1 }).ok, false);
+        assert.strictEqual(parseDeliveryInput({ deliveryVolumeLitres: 'abc' }).ok, false);
+        assert.ok(DELIVERY_SCHEMA_SQL.some((x) => /delivery_fee_per_km/.test(x)));
+        assert.ok(DELIVERY_SCHEMA_SQL.some((x) => /products ADD COLUMN IF NOT EXISTS volume_litres/.test(x)));
+        assert.ok(DELIVERY_SCHEMA_SQL.some((x) => /delivery_breakdown/.test(x)));
+    }
     console.log('PASS delivery helpers: fee calc, validation, COD detection, schema ensure');
+    console.log('PASS manual delivery quote: base + distance + volume, fallback, manual volume');
 
     // ---- Order creation: distinct-vendor fee, client shippingPrice ignored ----
     reset();
@@ -279,6 +309,57 @@ const loadModel = (rel) => {
     assert.strictEqual(r.body.deliveryFeePaid, false);
     const codOrder = state.orders.get(r.body._id);
     console.log('PASS order create: distinct-vendor delivery fee server-computed');
+
+    // ---- Order creation with manual distance/volume delivery space ----
+    reset();
+    seedProduct({ _id: 'pd1', price: 1000, vendor: 'v1', vendorDeliveryFee: 100, vendorDeliveryFeePerKm: 20, vendorDeliveryFeePerLitre: 5, volumeLitres: 20 });
+    r = await call(orders.addOrderItems, {
+        user: { _id: 'buyer1', role: 'user' },
+        body: {
+            buyerAgreementAccepted: true, paymentMethod: 'Cash on Delivery',
+            orderItems: [{ product: 'pd1', quantity: 2 }],
+            deliveryDistanceKm: 10, deliveryVolumeLitres: 999, shippingPrice: 1,
+            shippingAddress: { town: 'Kakamega', address: 'Mumias Road' },
+        },
+    });
+    assert.strictEqual(r.code, 201, JSON.stringify(r.body));
+    assert.strictEqual(r.body.deliveryFee, 500, '100 + 20x10km + 5x(20Lx2); client fee ignored');
+    assert.strictEqual(r.body.deliveryDistanceKm, 10);
+    assert.strictEqual(r.body.deliveryVolumeLitres, 40);
+    assert.strictEqual(r.body.deliveryBreakdown[0].fee, 500);
+    assert.strictEqual(r.body.totalPrice, 2500);
+    r = await call(orders.addOrderItems, {
+        user: { _id: 'buyer1', role: 'user' },
+        body: {
+            buyerAgreementAccepted: true, paymentMethod: 'Cash on Delivery',
+            orderItems: [{ product: 'pd1', quantity: 1 }],
+            deliveryDistanceKm: -3,
+            shippingAddress: { town: 'Kakamega', address: 'Mumias Road' },
+        },
+    });
+    assert.strictEqual(r.code, 400, 'negative distance rejected');
+    // Restore the COD order the STK tests below operate on.
+    reset();
+    seedProduct({ _id: 'p1', price: 500, vendor: 'v1', vendorDeliveryFee: 200 });
+    seedProduct({ _id: 'p2', price: 100, vendor: 'v1', vendorDeliveryFee: 200 });
+    seedProduct({ _id: 'p3', price: 300, vendor: 'v2', vendorDeliveryFee: null });
+    seedProduct({ _id: 'p4', price: 50, vendor: 'v3', vendorDeliveryFee: 0 });
+    state.settings.set('flat_rate_shipping_fee', 150);
+    r = await call(orders.addOrderItems, {
+        user: { _id: 'buyer1', role: 'user' },
+        body: {
+            buyerAgreementAccepted: true, paymentMethod: 'Cash on Delivery',
+            orderItems: [
+                { product: 'p1', quantity: 1 }, { product: 'p2', quantity: 2 },
+                { product: 'p3', quantity: 1 }, { product: 'p4', quantity: 1 },
+            ],
+            shippingPrice: 9999, totalPrice: 1,
+            shippingAddress: { town: 'Nairobi', address: 'Kimathi Street' },
+        },
+    });
+    assert.strictEqual(r.code, 201, JSON.stringify(r.body));
+    assert.strictEqual(r.body.deliveryFee, 350);
+    console.log('PASS order create manual delivery: distance/volume fee, breakdown stored, invalid rejected');
 
     // ---- STK push: COD charges only the delivery fee, purpose=delivery ----
     r = await call(payments.initiateStkPush, {

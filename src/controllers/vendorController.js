@@ -20,7 +20,11 @@ const getTopVendors = async (req, res) => {
                 followersCount: vendor.followersCount,
                 productsCount,
                 description: vendor.storeDescription,
-                deliveryFee: vendor.deliveryFee ?? null
+                deliveryFee: vendor.deliveryFee ?? null,
+                deliveryFeePerKm: vendor.deliveryFeePerKm ?? null,
+                deliveryFeePerLitre: vendor.deliveryFeePerLitre ?? null,
+                deliveryFeePerKm: vendor.deliveryFeePerKm ?? null,
+                deliveryFeePerLitre: vendor.deliveryFeePerLitre ?? null
             };
         }));
 

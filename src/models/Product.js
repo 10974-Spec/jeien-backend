@@ -18,6 +18,8 @@ const rowToProduct = (row) => {
         salesType: row.sales_type,
         wholesalePrice: row.wholesale_price ? parseFloat(row.wholesale_price) : undefined,
         wholesaleMinQty: row.wholesale_min_qty,
+        volumeLitres: row.volume_litres === null || row.volume_litres === undefined
+            ? 0 : parseFloat(row.volume_litres),
         isActive: row.is_active,
         isApproved: row.is_approved,
         isFeatured: row.is_featured,
@@ -35,6 +37,10 @@ const rowToProduct = (row) => {
         // Vendor's delivery fee (null = not set, flat-rate fallback).
         vendorDeliveryFee: row.vendor_delivery_fee === null || row.vendor_delivery_fee === undefined
             ? null : parseFloat(row.vendor_delivery_fee),
+        vendorDeliveryFeePerKm: row.vendor_delivery_fee_per_km === null || row.vendor_delivery_fee_per_km === undefined
+            ? null : parseFloat(row.vendor_delivery_fee_per_km),
+        vendorDeliveryFeePerLitre: row.vendor_delivery_fee_per_litre === null || row.vendor_delivery_fee_per_litre === undefined
+            ? null : parseFloat(row.vendor_delivery_fee_per_litre),
     };
 };
 
@@ -49,6 +55,8 @@ const rowToProductWithVendor = (row, vendorFields = 'name storeName') => {
         storeName: row.vendor_store_name,
         phone: row.vendor_phone || null,
         deliveryFee: p.vendorDeliveryFee,
+        deliveryFeePerKm: p.vendorDeliveryFeePerKm,
+        deliveryFeePerLitre: p.vendorDeliveryFeePerLitre,
         ...(selectAll || vendorFields.includes('email') ? { email: row.vendor_email } : {}),
         ...(selectAll || vendorFields.includes('storeLogo') ? { storeLogo: row.vendor_store_logo } : {}),
         ...(selectAll || vendorFields.includes('profileImage') ? { profileImage: row.vendor_profile_image } : {}),
@@ -65,7 +73,11 @@ const Product = {
                 `SELECT p.*, u.name AS vendor_name, u.store_name AS vendor_store_name,
                   u.store_logo AS vendor_store_logo, u.profile_image AS vendor_profile_image,
                   u.followers_count AS vendor_followers_count, u.email AS vendor_email,
-                  u.phone AS vendor_phone, u.delivery_fee AS vendor_delivery_fee
+                  u.phone AS vendor_phone, u.delivery_fee AS vendor_delivery_fee,
+                  u.delivery_fee_per_km AS vendor_delivery_fee_per_km,
+                  u.delivery_fee_per_litre AS vendor_delivery_fee_per_litre,
+                  u.delivery_fee_per_km AS vendor_delivery_fee_per_km,
+                  u.delivery_fee_per_litre AS vendor_delivery_fee_per_litre
                  FROM products p LEFT JOIN users u ON p.vendor_id = u.id
                  WHERE p.id = $1`, [id]
             );
@@ -79,7 +91,11 @@ const Product = {
         let query = `SELECT p.*, u.name AS vendor_name, u.store_name AS vendor_store_name,
                       u.store_logo AS vendor_store_logo, u.profile_image AS vendor_profile_image,
                       u.followers_count AS vendor_followers_count, u.email AS vendor_email,
-                  u.phone AS vendor_phone, u.delivery_fee AS vendor_delivery_fee
+                  u.phone AS vendor_phone, u.delivery_fee AS vendor_delivery_fee,
+                  u.delivery_fee_per_km AS vendor_delivery_fee_per_km,
+                  u.delivery_fee_per_litre AS vendor_delivery_fee_per_litre,
+                  u.delivery_fee_per_km AS vendor_delivery_fee_per_km,
+                  u.delivery_fee_per_litre AS vendor_delivery_fee_per_litre
                      FROM products p LEFT JOIN users u ON p.vendor_id = u.id WHERE 1=1`;
         const values = [];
 
@@ -134,11 +150,12 @@ const Product = {
         return rows.map(r => rowToProductWithVendor(r));
     },
     async create(data) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             `INSERT INTO products (vendor_id, name, description, price, original_price, category,
              stock, images, colors, sizes, tags, sales_type, wholesale_price, wholesale_min_qty,
-             is_active, is_approved, is_featured)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+             is_active, is_approved, is_featured, volume_litres)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
             [
                 data.vendor, data.name, data.description, data.price,
                 data.originalPrice || null, data.category, data.stock || 0,
@@ -146,24 +163,27 @@ const Product = {
                 data.salesType || 'retail', data.wholesalePrice || null,
                 data.wholesaleMinQty || 5, data.isActive !== false,
                 data.isApproved || false, data.isFeatured || false,
+                Math.max(0, Number(data.volumeLitres) || 0),
             ]
         );
         return rowToProduct(rows[0]);
     },
     async save(product) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             `UPDATE products SET name=$1, description=$2, price=$3, original_price=$4,
              category=$5, stock=$6, images=$7, colors=$8, sizes=$9, tags=$10, sales_type=$11,
              wholesale_price=$12, wholesale_min_qty=$13, is_active=$14, is_approved=$15,
-             is_featured=$16, updated_at=NOW()
-             WHERE id=$17 RETURNING *`,
+             is_featured=$16, volume_litres=$17, updated_at=NOW()
+             WHERE id=$18 RETURNING *`,
             [
                 product.name, product.description, product.price, product.originalPrice || null,
                 product.category, product.stock, product.images || [], product.colors || [],
                 product.sizes || [], product.tags || [], product.salesType || 'retail',
                 product.wholesalePrice || null, product.wholesaleMinQty || 5,
                 product.isActive !== false, product.isApproved || false,
-                product.isFeatured || false, product._id,
+                product.isFeatured || false,
+                Math.max(0, Number(product.volumeLitres) || 0), product._id,
             ]
         );
         return rowToProduct(rows[0]);

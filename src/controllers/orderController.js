@@ -6,7 +6,7 @@ const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliat
 const sendSMS = require('../utils/sms');
 const generateInvoice = require('../utils/pdf');
 const { generateOrderForm, orderMoney } = generateInvoice;
-const { computeDeliveryFee, isCashOnDelivery, orderDeliveryFee } = require('../utils/delivery');
+const { computeDeliveryQuote, parseDeliveryInput, MAX_DELIVERY_FEE, isCashOnDelivery, orderDeliveryFee } = require('../utils/delivery');
 const { normalizePhone } = require('../utils/vendorOtp');
 const {
     parseGuestCheckout, normalizeShippingAddress, optionalEmail,
@@ -90,6 +90,10 @@ const addOrderItems = async (req, res) => {
         if (!Number.isFinite(shippingPrice) || shippingPrice < 0 || !Number.isFinite(taxPrice) || taxPrice < 0) {
             return res.status(400).json({ message: 'Invalid shipping/tax amount' });
         }
+        const deliveryInput = parseDeliveryInput(req.body);
+        if (!deliveryInput.ok) {
+            return res.status(400).json({ message: deliveryInput.message });
+        }
         if (shippingAddress !== undefined && shippingAddress !== null
             && typeof shippingAddress !== 'string'
             && (typeof shippingAddress !== 'object' || Array.isArray(shippingAddress))) {
@@ -119,7 +123,7 @@ const addOrderItems = async (req, res) => {
 
         const enrichedItems = [];
         const sellerContacts = [];
-        const vendorFees = new Map(); // distinct vendorId -> delivery fee (null = unset)
+        const vendorDelivery = new Map(); // distinct vendorId -> manual rates + product volume
         let itemsPrice = 0;
         for (const [productId, quantity] of qtyByProduct) {
             const product = await Product.findById(productId, true); // populate vendor (fee/contact)
@@ -143,10 +147,20 @@ const addOrderItems = async (req, res) => {
                 name: product.vendorName || product.vendor?.name,
                 phone: product.vendorPhone || product.vendor?.phone,
             });
-            if (!vendorFees.has(String(vendorId))) {
-                const fee = product.vendorDeliveryFee ?? product.vendor?.deliveryFee ?? null;
-                vendorFees.set(String(vendorId), fee === null || fee === undefined ? null : Number(fee));
+            if (!vendorDelivery.has(String(vendorId))) {
+                vendorDelivery.set(String(vendorId), {
+                    vendorId,
+                    storeName: product.vendorStoreName || product.vendor?.storeName || null,
+                    baseFee: product.vendorDeliveryFee ?? product.vendor?.deliveryFee ?? null,
+                    feePerKm: product.vendorDeliveryFeePerKm ?? product.vendor?.deliveryFeePerKm ?? null,
+                    feePerLitre: product.vendorDeliveryFeePerLitre ?? product.vendor?.deliveryFeePerLitre ?? null,
+                    volumeLitres: 0,
+                    quantity: 0,
+                });
             }
+            const vendorEntry = vendorDelivery.get(String(vendorId));
+            vendorEntry.volumeLitres += Math.max(0, Number(product.volumeLitres) || 0) * quantity;
+            vendorEntry.quantity += quantity;
             enrichedItems.push({
                 product: product._id,
                 name: product.name,
@@ -174,13 +188,31 @@ const addOrderItems = async (req, res) => {
         }
 
         // Delivery fee is server-computed, never client-sent (the
-        // shippingPrice field is accepted for compatibility and ignored):
-        // sum over the distinct vendors in the cart of each vendor's own
-        // delivery fee, falling back to the flat-rate setting per vendor
-        // who has not set one. No "free delivery" concept.
-        const flatRateSetting = await Setting.findOne({ key: 'flat_rate_shipping_fee' }).catch(() => null);
-        const flatRate = flatRateSetting ? Number(flatRateSetting.value) : 0;
-        const effectiveShipping = computeDeliveryFee([...vendorFees.values()], flatRate);
+        // shippingPrice field is accepted for compatibility and ignored).
+        // Manual delivery space: each vendor manually fills base fee +
+        // fee per km + fee per litre; the buyer manually fills the
+        // delivery distance (and total product volume when products carry
+        // none). Admin fallback rates apply per vendor who set none.
+        // No "free delivery" concept.
+        const [flatRateSetting, perKmSetting, perLitreSetting] = await Promise.all([
+            Setting.findOne({ key: 'flat_rate_shipping_fee' }).catch(() => null),
+            Setting.findOne({ key: 'delivery_fee_per_km' }).catch(() => null),
+            Setting.findOne({ key: 'delivery_fee_per_litre' }).catch(() => null),
+        ]);
+        const deliveryQuote = computeDeliveryQuote({
+            vendors: [...vendorDelivery.values()],
+            distanceKm: deliveryInput.distanceKm,
+            manualVolumeLitres: deliveryInput.manualVolumeLitres,
+            fallback: {
+                baseFee: flatRateSetting ? Number(flatRateSetting.value) : 0,
+                feePerKm: perKmSetting ? Number(perKmSetting.value) : 0,
+                feePerLitre: perLitreSetting ? Number(perLitreSetting.value) : 0,
+            },
+        });
+        if (deliveryQuote.total > MAX_DELIVERY_FEE) {
+            return res.status(400).json({ message: 'Delivery fee for this distance/volume is too high — contact the seller to confirm delivery' });
+        }
+        const effectiveShipping = deliveryQuote.total;
 
         const round2 = (n) => Math.round(n * 100) / 100;
         const totalPrice = round2(Math.max(0, itemsPrice - discount) + effectiveShipping + taxPrice);
@@ -212,6 +244,9 @@ const addOrderItems = async (req, res) => {
             discount: round2(discount),
             amountPaid: 0,
             deliveryFeePaid: false,
+            deliveryDistanceKm: deliveryQuote.distanceKm,
+            deliveryVolumeLitres: deliveryQuote.volumeLitres,
+            deliveryBreakdown: deliveryQuote.breakdown,
             balanceDue: totalPrice,
             paymentStatus: 'PENDING',
             totalPrice,
@@ -310,6 +345,9 @@ const getOrderDocument = (kind) => async (req, res) => {
                 amountPaid: money.amountPaid,
                 balanceDue: money.balanceDue,
                 deliveryFeePaid: money.deliveryFeePaid,
+                deliveryDistanceKm: view.deliveryDistanceKm || 0,
+                deliveryVolumeLitres: view.deliveryVolumeLitres || 0,
+                deliveryBreakdown: view.deliveryBreakdown || [],
                 paymentMethod: view.paymentMethod || 'M-Pesa',
                 isPaid: Boolean(view.isPaid),
                 paidAt: view.paidAt || null,
