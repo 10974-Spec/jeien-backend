@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const { ensureGuestSchema } = require('../utils/guestCheckout');
+const { ensureDeliverySchema } = require('../utils/delivery');
 
 const rowToPayment = (row) => {
     if (!row) return null;
@@ -13,6 +14,9 @@ const rowToPayment = (row) => {
         merchantRequestID: row.merchant_request_id,
         mpesaReceiptNumber: row.mpesa_receipt_number,
         status: row.status,
+        // 'full' settles the order; 'delivery' is the COD upfront
+        // delivery-fee payment and must never mark the order paid.
+        purpose: row.purpose === 'delivery' ? 'delivery' : 'full',
         resultDesc: row.result_desc,
         transactionDate: row.transaction_date,
         createdAt: row.created_at,
@@ -28,10 +32,12 @@ const rowToPayment = (row) => {
 
 const Payment = {
     async findById(id) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query('SELECT * FROM payments WHERE id = $1', [id]);
         return rowToPayment(rows[0]);
     },
     async findOne(filter) {
+        await ensureDeliverySchema(pool);
         if (filter.checkoutRequestID) {
             const { rows } = await pool.query(
                 'SELECT * FROM payments WHERE checkout_request_id = $1', [filter.checkoutRequestID]
@@ -41,12 +47,14 @@ const Payment = {
         return null;
     },
     async findByOrder(orderId) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             'SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC', [orderId]
         );
         return rows.map(rowToPayment);
     },
     async find(filter = {}) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             `SELECT p.*,
               o.total_price AS order_total_price, o.status AS order_status, o.created_at AS order_created_at,
@@ -66,22 +74,24 @@ const Payment = {
         });
     },
     async create(data) {
-        await ensureGuestSchema(pool);
+        await ensureGuestSchema(pool); await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
-            `INSERT INTO payments (order_id, user_id, amount, phone_number, checkout_request_id, merchant_request_id, status)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-            [data.order, data.user || null, data.amount, data.phoneNumber, data.checkoutRequestID, data.merchantRequestID, data.status || 'pending']
+            `INSERT INTO payments (order_id, user_id, amount, phone_number, checkout_request_id, merchant_request_id, status, purpose)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+            [data.order, data.user || null, data.amount, data.phoneNumber, data.checkoutRequestID, data.merchantRequestID, data.status || 'pending', data.purpose === 'delivery' ? 'delivery' : 'full']
         );
         return rowToPayment(rows[0]);
     },
     async save(payment) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
-            `UPDATE payments SET status=$1, mpesa_receipt_number=$2, transaction_date=$3, result_desc=$4
-             WHERE id=$5 RETURNING *`,
-            [payment.status, payment.mpesaReceiptNumber || null, payment.transactionDate || null, payment.resultDesc || null, payment._id]
+            `UPDATE payments SET status=$1, mpesa_receipt_number=$2, transaction_date=$3, result_desc=$4, purpose=$5
+             WHERE id=$6 RETURNING *`,
+            [payment.status, payment.mpesaReceiptNumber || null, payment.transactionDate || null, payment.resultDesc || null, payment.purpose === 'delivery' ? 'delivery' : 'full', payment._id]
         );
         return rowToPayment(rows[0]);
     },
 };
 
 module.exports = Payment;
+module.exports.rowToPayment = rowToPayment; // exported for mock tests

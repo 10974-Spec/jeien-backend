@@ -15,7 +15,8 @@
 // 5 reconciliations per list request, and any error/ambiguous response
 // leaves the order exactly as it was. Reconciliation must never break an
 // order read, so all failures are logged and swallowed.
-const axios = require('axios');
+const { darajaPost, formatDarajaError } = require('./darajaHttp');
+const { applyPaymentToOrder, isCashOnDelivery, orderDeliveryFee } = require('./delivery');
 const getMpesaToken = require('./mpesaToken');
 const Payment = require('../models/Payment');
 const Order = require('../models/Order');
@@ -47,7 +48,9 @@ const queryStkPush = async (checkoutRequestID) => {
         process.env.MPESA_ENV === 'production'
             ? 'https://api.safaricom.co.ke/mpesa/stkpushquery/v1/query'
             : 'https://sandbox.safaricom.co.ke/mpesa/stkpushquery/v1/query';
-    const response = await axios.post(
+    // darajaPost falls back default -> IPv6 -> IPv4 on network errors
+    // (production host has no IPv4 route; IPv6 reaches Daraja).
+    const response = await darajaPost(
         url,
         {
             BusinessShortCode: shortCode,
@@ -66,6 +69,10 @@ const createReconciler = (deps) => {
     const markOrderPaid = async (order, paidAt, source) => {
         order.isPaid = true;
         order.paidAt = order.paidAt || paidAt || new Date(deps.now()).toISOString();
+        if (Number(order.totalPrice) > 0) order.amountPaid = Number(order.totalPrice);
+        order.deliveryFeePaid = true;
+        order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+        order.balanceDue = 0;
         // Invoice UIs key off status/paymentStatus, not isPaid alone. A paid
         // order left at pending (any casing) must read PAID everywhere.
         if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
@@ -73,6 +80,17 @@ const createReconciler = (deps) => {
         order.invoiceStatus = 'PAID';
         await deps.Order.save(order);
         console.log(`[M-Pesa] Reconciled order ${order._id} to PAID (${source})`);
+        return order;
+    };
+
+    // COD upfront delivery-fee payment: mark the delivery fee paid and
+    // add to amountPaid, but do NOT mark the order paid (balance is cash
+    // on delivery) unless the payment covers the whole total.
+    const markDeliveryPaid = async (order, payment, source) => {
+        applyPaymentToOrder(order, payment, payment.amount,
+            payment.transactionDate || payment.createdAt || new Date(deps.now()).toISOString());
+        await deps.Order.save(order);
+        console.log(`[M-Pesa] Reconciled order ${order._id} delivery fee PAID, balance due ${order.balanceDue} (${source})`);
         return order;
     };
 
@@ -91,23 +109,38 @@ const createReconciler = (deps) => {
             const payments = await deps.Payment.findByOrder(order._id);
             if (!payments || payments.length === 0) return order;
 
-            // A completed payment for less than the order total (e.g. an old
-            // client-priced STK push) must not settle the invoice.
+            // A completed FULL payment for less than the order total (e.g.
+            // an old client-priced STK push) must not settle the invoice.
+            // A completed DELIVERY payment (COD upfront fee) is checked
+            // against the delivery fee instead — it is supposed to be
+            // less than the total, and coversTotal must not block it from
+            // reconciling the delivery status.
             const coversTotal = (p) => !(Number(order.totalPrice) > 0 && Number(p.amount) > 0)
                 || Number(p.amount) + 0.01 >= Number(order.totalPrice);
+            const deliveryFee = orderDeliveryFee(order);
+            const coversDeliveryFee = (p) => !(deliveryFee > 0 && Number(p.amount) > 0)
+                || Number(p.amount) + 0.01 >= deliveryFee;
+            const isDelivery = (p) => p.purpose === 'delivery';
 
             // Layer 1: payment completed, order never flipped.
-            const completed = payments.find((p) => p.status === 'completed' && coversTotal(p));
-            if (completed) {
+            const completedFull = payments.find((p) => p.status === 'completed' && !isDelivery(p) && coversTotal(p));
+            if (completedFull) {
                 return await markOrderPaid(
                     order,
-                    completed.transactionDate || completed.createdAt,
+                    completedFull.transactionDate || completedFull.createdAt,
                     'completed payment record'
                 );
             }
+            const completedDelivery = payments.find((p) => p.status === 'completed' && isDelivery(p) && coversDeliveryFee(p));
+            if (completedDelivery && !order.deliveryFeePaid) {
+                return await markDeliveryPaid(order, completedDelivery, 'completed delivery payment record');
+            }
 
             // Layer 2: payment still pending — ask Safaricom.
-            const pending = payments.find((p) => p.status === 'pending' && p.checkoutRequestID && coversTotal(p));
+            const pending = payments.find((p) => p.status === 'pending' && p.checkoutRequestID
+                && (isDelivery(p)
+                    ? (!order.deliveryFeePaid && coversDeliveryFee(p))
+                    : coversTotal(p)));
             if (!pending) return order;
             const ageMs = deps.now() - new Date(pending.createdAt).getTime();
             if (isNaN(ageMs) || ageMs < MIN_PAYMENT_AGE_MS || ageMs > MAX_PAYMENT_AGE_MS) return order;
@@ -122,7 +155,7 @@ const createReconciler = (deps) => {
                 // Includes Daraja's "transaction is being processed" error
                 // while the customer is still entering their PIN.
                 console.log(
-                    `[M-Pesa] STK query for order ${order._id} inconclusive: ${error.response?.data?.errorMessage || error.message}`
+                    `[M-Pesa] STK query for order ${order._id} inconclusive: ${formatDarajaError(error)}`
                 );
                 return order;
             }
@@ -135,6 +168,9 @@ const createReconciler = (deps) => {
                 pending.status = 'completed';
                 pending.resultDesc = result.ResultDesc || pending.resultDesc;
                 await deps.Payment.save(pending);
+                if (pending.purpose === 'delivery') {
+                    return await markDeliveryPaid(order, pending, 'STK query ResultCode 0');
+                }
                 return await markOrderPaid(order, new Date(deps.now()).toISOString(), 'STK query ResultCode 0');
             }
             if (TERMINAL_FAILURE_CODES.includes(resultCode)) {
@@ -150,7 +186,11 @@ const createReconciler = (deps) => {
     };
 
     const reconcileOrders = async (orders) => {
-        const unpaid = (orders || []).filter((o) => o && (!o.isPaid || !o.paidAt || !o.status || String(o.status).toLowerCase() === 'pending')).slice(0, MAX_RECONCILE_PER_REQUEST);
+        // COD orders with the delivery fee already paid are legitimately
+        // unpaid until delivery; don't spend reconcile slots on them.
+        const unpaid = (orders || []).filter((o) => o
+            && !(isCashOnDelivery(o.paymentMethod) && o.deliveryFeePaid && !o.isPaid)
+            && (!o.isPaid || !o.paidAt || !o.status || String(o.status).toLowerCase() === 'pending')).slice(0, MAX_RECONCILE_PER_REQUEST);
         for (const order of unpaid) {
             await reconcileOrder(order);
         }

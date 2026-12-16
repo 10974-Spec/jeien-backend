@@ -30,7 +30,7 @@ const initSettings = async () => {
         { key: 'require_vendor_admin_approval', value: true, type: 'boolean', category: 'Vendor Settings', isPublic: false, description: 'Require admin review for new vendors.' },
         { key: 'auto_approve_products', value: true, type: 'boolean', category: 'Product Settings', isPublic: false, description: 'Instantly publish new vendor products.' },
         { key: 'low_stock_alert_threshold', value: 5, type: 'number', category: 'Product Settings', isPublic: false, description: 'Stock quantity that triggers low-stock alerts.' },
-        { key: 'flat_rate_shipping_fee', value: 0, type: 'number', category: 'Shipping Settings', isPublic: true, description: 'Global flat rate shipping amount.' },
+        { key: 'flat_rate_shipping_fee', value: 0, type: 'number', category: 'Shipping Settings', isPublic: true, description: 'Fallback delivery fee per vendor who has not set their own delivery fee.' },
         { key: 'vat_percentage', value: 16, type: 'number', category: 'Tax & VAT Settings', isPublic: false, description: 'Standard VAT percentage.' },
         { key: 'maintenance_mode', value: false, type: 'boolean', category: 'System & Technical Settings', isPublic: true, description: 'Take the storefront offline for maintenance.' },
         { key: 'allow_product_reviews', value: true, type: 'boolean', category: 'Review & Rating Settings', isPublic: true, description: 'Allow users to leave reviews.' },

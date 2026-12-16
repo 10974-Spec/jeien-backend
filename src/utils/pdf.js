@@ -1,10 +1,40 @@
 const PDFDocument = require('pdfkit');
+const { isCashOnDelivery, orderAmountPaid, orderBalanceDue, round2 } = require('./delivery');
 
-const invoicePaymentStatus = (order) => (order && (order.isPaid || order.paymentStatus === 'PAID' || order.invoiceStatus === 'PAID')) ? 'PAID' : 'PENDING';
+// PAID only when the order is actually settled; a COD order whose upfront
+// delivery fee is paid reads DELIVERY_PAID, never PAID.
+const invoicePaymentStatus = (order) => {
+    if (order && (order.isPaid || order.paymentStatus === 'PAID' || order.invoiceStatus === 'PAID')) return 'PAID';
+    if (order && (order.deliveryFeePaid || order.paymentStatus === 'DELIVERY_PAID')) return 'DELIVERY_PAID';
+    return 'PENDING';
+};
 
-// Buyer lines for the invoice. Guests have phone + shipping address and
-// usually no email: show what exists, never a fabricated email.
-const invoiceBuyerLines = (order = {}) => {
+// Money breakdown shared by invoice + order form. Delivery is a vendor
+// charge (possibly 0.00 when the vendor set no fee) — never "FREE".
+const orderMoney = (order = {}) => {
+    const totalPrice = round2(Number(order.totalPrice || 0));
+    const deliveryFee = round2(Number(order.shippingPrice ?? order.deliveryFee ?? 0) || 0);
+    const itemsPrice = order.itemsPrice === null || order.itemsPrice === undefined
+        ? round2(Math.max(0, totalPrice - deliveryFee))
+        : round2(Number(order.itemsPrice || 0));
+    return {
+        itemsPrice,
+        deliveryFee,
+        shippingPrice: deliveryFee,
+        taxPrice: round2(Number(order.taxPrice || 0)),
+        discount: round2(Number(order.discount || 0)),
+        totalPrice,
+        amountPaid: orderAmountPaid(order),
+        balanceDue: orderBalanceDue(order),
+        deliveryFeePaid: Boolean(order.deliveryFeePaid || order.isPaid),
+    };
+};
+
+const kes = (n) => `KSh ${Number(n || 0).toFixed(2)}`;
+
+// Buyer lines for invoice/order form. Guests have phone + shipping
+// address and usually no email: show what exists, never a fabricated one.
+const buyerLines = (order = {}, heading = 'Bill To:') => {
     const addr = order.shippingAddress || {};
     const name = order.guestName || order.userName || addr.fullName
         || (order.user && typeof order.user === 'object' ? order.user.name : null);
@@ -14,11 +44,11 @@ const invoiceBuyerLines = (order = {}) => {
         || (order.user && typeof order.user === 'object' ? order.user.email : null);
     const addressText = [addr.address, addr.street, addr.estate, addr.area,
         addr.town, addr.city, addr.county, addr.country].filter(Boolean).join(', ');
-    const lines = ['Bill To:'];
+    const lines = [heading];
     if (name) lines.push(String(name));
     if (phone) lines.push(`Phone: ${phone}`);
     if (email) lines.push(`Email: ${email}`);
-    if (addressText) lines.push(`Shipping Address: ${addressText}`);
+    if (addressText) lines.push(`Delivery Address: ${addressText}`);
     const sellers = (order.sellerContact || []).filter((x) => x && x.phone);
     if (sellers.length) {
         lines.push(`Seller contact (call/WhatsApp): ${sellers.map((x) => `${x.storeName || x.name || 'Seller'} ${x.phone}`).join('; ')}`);
@@ -28,81 +58,88 @@ const invoiceBuyerLines = (order = {}) => {
     if (order.manualInstructions) lines.push(order.manualInstructions);
     return lines;
 };
+const invoiceBuyerLines = (order = {}) => buyerLines(order, 'Bill To:');
+const orderFormBuyerLines = (order = {}) => buyerLines(order, 'Deliver To:');
 
-const generateInvoice = (order, res) => {
+// All text lines of a document, in order. The PDF renders exactly these
+// (plus the items table), so tests can assert invoice vs order-form
+// wording without parsing PDF bytes.
+const documentLines = (order = {}, kind = 'invoice') => {
+    const isForm = kind === 'order-form';
+    const money = orderMoney(order);
+    const status = invoicePaymentStatus(order);
+    const cod = isCashOnDelivery(order.paymentMethod);
+    const lines = [
+        isForm ? 'ORDER FORM' : 'Invoice',
+        `${isForm ? 'Order Form Number' : 'Invoice Number'}: ${order._id}`,
+        `${isForm ? 'Order Date' : 'Invoice Date'}: ${order.createdAt ? new Date(order.createdAt).toLocaleDateString() : new Date().toLocaleDateString()}`,
+        `Payment Status: ${status}`,
+        `Payment Method: ${order.paymentMethod || 'M-Pesa'}`,
+        ...(isForm ? orderFormBuyerLines(order) : invoiceBuyerLines(order)),
+        'Items:',
+        ...(order.orderItems || []).map((item) =>
+            `${item.name} x ${item.quantity} @ ${kes(item.price)} = ${kes(Number(item.price || 0) * Number(item.quantity || 0))}`),
+        `Subtotal: ${kes(money.itemsPrice)}`,
+    ];
+    if (money.discount > 0) lines.push(`Discount: -${kes(money.discount)}`);
+    if (money.taxPrice > 0) lines.push(`Tax: ${kes(money.taxPrice)}`);
+    lines.push(
+        `Delivery fee (vendor): ${kes(money.deliveryFee)}`,
+        `Total: ${kes(money.totalPrice)}`,
+        `${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`,
+        `${isForm ? 'Balance due on delivery' : 'Balance Due'}: ${kes(money.balanceDue)}`,
+    );
+    if (isForm && cod) {
+        lines.push(money.deliveryFeePaid
+            ? 'Cash on Delivery: delivery fee paid upfront; pay the balance in cash when your order is delivered.'
+            : 'Cash on Delivery: pay the delivery fee upfront via M-Pesa, then pay the balance in cash when your order is delivered.');
+    }
+    return lines;
+};
+
+const generateDocument = (order, res, kind = 'invoice') => {
+    const isForm = kind === 'order-form';
     const doc = new PDFDocument({ margin: 50 });
+    const filename = encodeURIComponent(`${isForm ? 'Order-Form' : 'Invoice'}-${order._id}.pdf`);
 
-    let filename = `Invoice-${order._id}.pdf`;
-    filename = encodeURIComponent(filename);
-
-    // Stream response
     res.setHeader('Content-disposition', 'attachment; filename="' + filename + '"');
     res.setHeader('Content-type', 'application/pdf');
-
     doc.pipe(res);
 
     // Header
     doc
         .fillColor('#444444')
         .fontSize(20)
-        .text('Jeien Agencies', 110, 57)
+        .text('Jeien Agencies', 50, 57)
         .fontSize(10)
         .text('123 Main Street', 200, 65, { align: 'right' })
         .text('Nairobi, Kenya', 200, 80, { align: 'right' })
-        .moveDown();
+        .moveDown(2);
 
-    // Invoice Info
-    doc.fontSize(20).text('Invoice', 50, 160);
-    doc
-        .fontSize(10)
-        .text(`Invoice Number: ${order._id}`, 50, 200)
-        .text(`Invoice Date: ${new Date().toLocaleDateString()}`, 50, 215)
-        .text(`Payment Status: ${invoicePaymentStatus(order)}`, 50, 230)
-        .text(`Balance Due: ${invoicePaymentStatus(order) === 'PAID' ? '0.00' : Number(order.totalPrice || 0).toFixed(2)}`, 50, 245)
-        .text(`Payment Method: ${order.paymentMethod || 'M-Pesa'}`, 50, 260)
-        .moveDown();
-    const buyerLines = invoiceBuyerLines(order);
-    doc.fontSize(10).text(buyerLines.join('\n'), 50, 278, { width: 500 });
-
-    // Table Header
-    const tableTop = Math.max(400, 278 + buyerLines.join(' ').length / 95 * 14 + 30);
-    doc.font('Helvetica-Bold');
-    doc
-        .text('Item', 50, tableTop)
-        .text('Quantity', 300, tableTop)
-        .text('Price', 350, tableTop) // Adjusted X position
-        .text('Total', 450, tableTop); // Adjusted X position used to be 400
-
-    // Table Lines
-    doc
-        .strokeColor('#aaaaaa')
-        .lineWidth(1)
-        .moveTo(50, tableTop + 15)
-        .lineTo(550, tableTop + 15)
-        .stroke();
-
-    // Items
-    let i = 0;
-    doc.font('Helvetica');
-    for (const item of order.orderItems || []) {
-        const y = tableTop + 30 + (i * 30);
-        doc
-            .text(item.name, 50, y)
-            .text(String(item.quantity), 300, y)
-            .text(Number(item.price || 0).toFixed(2), 350, y)
-            .text((Number(item.price || 0) * Number(item.quantity || 0)).toFixed(2), 450, y);
-        i++;
+    const lines = documentLines(order, kind);
+    doc.fontSize(20).text(lines[0], 50, 120);
+    doc.fontSize(10);
+    let y = 155;
+    for (const line of lines.slice(1)) {
+        const bold = /^(Subtotal|Total|Balance|Delivery fee|Amount paid|Items:)/.test(line);
+        doc.font(bold ? 'Helvetica-Bold' : 'Helvetica');
+        doc.text(line, 50, y, { width: 500 });
+        y += 16 + Math.floor(line.length / 95) * 13;
+        if (y > 720) { doc.addPage(); y = 60; }
     }
-
-    // Total
-    const subtotalPosition = tableTop + (i + 1) * 30;
-    doc.font('Helvetica-Bold');
-    doc.text('Total:', 350, subtotalPosition);
-    doc.text(Number(order.totalPrice || 0).toFixed(2), 450, subtotalPosition);
 
     doc.end();
 };
 
+const generateInvoice = (order, res) => generateDocument(order, res, 'invoice');
+const generateOrderForm = (order, res) => generateDocument(order, res, 'order-form');
+
 generateInvoice.invoicePaymentStatus = invoicePaymentStatus;
 generateInvoice.invoiceBuyerLines = invoiceBuyerLines;
+generateInvoice.orderFormBuyerLines = orderFormBuyerLines;
+generateInvoice.documentLines = documentLines;
+generateInvoice.orderMoney = orderMoney;
+generateInvoice.generateOrderForm = generateOrderForm;
+generateInvoice.generateDocument = generateDocument;
 module.exports = generateInvoice;
+module.exports.generateOrderForm = generateOrderForm;

@@ -5,6 +5,8 @@ const Setting = require('../models/Setting');
 const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliation');
 const sendSMS = require('../utils/sms');
 const generateInvoice = require('../utils/pdf');
+const { generateOrderForm, orderMoney } = generateInvoice;
+const { computeDeliveryFee, isCashOnDelivery, orderDeliveryFee } = require('../utils/delivery');
 const { normalizePhone } = require('../utils/vendorOtp');
 const {
     parseGuestCheckout, normalizeShippingAddress, optionalEmail,
@@ -117,9 +119,10 @@ const addOrderItems = async (req, res) => {
 
         const enrichedItems = [];
         const sellerContacts = [];
+        const vendorFees = new Map(); // distinct vendorId -> delivery fee (null = unset)
         let itemsPrice = 0;
         for (const [productId, quantity] of qtyByProduct) {
-            const product = await Product.findById(productId);
+            const product = await Product.findById(productId, true); // populate vendor (fee/contact)
             if (!product) return res.status(400).json({ message: `Product ${productId} not found` });
             if (!(product.isApproved && product.isActive)) {
                 return res.status(400).json({ message: `${product.name} is not available for purchase` });
@@ -140,6 +143,10 @@ const addOrderItems = async (req, res) => {
                 name: product.vendorName || product.vendor?.name,
                 phone: product.vendorPhone || product.vendor?.phone,
             });
+            if (!vendorFees.has(String(vendorId))) {
+                const fee = product.vendorDeliveryFee ?? product.vendor?.deliveryFee ?? null;
+                vendorFees.set(String(vendorId), fee === null || fee === undefined ? null : Number(fee));
+            }
             enrichedItems.push({
                 product: product._id,
                 name: product.name,
@@ -166,11 +173,14 @@ const addOrderItems = async (req, res) => {
             discount = Math.min(Math.max(discount, 0), itemsPrice);
         }
 
-        // A configured flat-rate shipping fee is a floor the client cannot
-        // undercut by sending shippingPrice: 0.
+        // Delivery fee is server-computed, never client-sent (the
+        // shippingPrice field is accepted for compatibility and ignored):
+        // sum over the distinct vendors in the cart of each vendor's own
+        // delivery fee, falling back to the flat-rate setting per vendor
+        // who has not set one. No "free delivery" concept.
         const flatRateSetting = await Setting.findOne({ key: 'flat_rate_shipping_fee' }).catch(() => null);
         const flatRate = flatRateSetting ? Number(flatRateSetting.value) : 0;
-        const effectiveShipping = Number.isFinite(flatRate) && flatRate > shippingPrice ? flatRate : shippingPrice;
+        const effectiveShipping = computeDeliveryFee([...vendorFees.values()], flatRate);
 
         const round2 = (n) => Math.round(n * 100) / 100;
         const totalPrice = round2(Math.max(0, itemsPrice - discount) + effectiveShipping + taxPrice);
@@ -198,7 +208,12 @@ const addOrderItems = async (req, res) => {
             itemsPrice: round2(itemsPrice),
             taxPrice,
             shippingPrice: effectiveShipping,
+            deliveryFee: effectiveShipping,
             discount: round2(discount),
+            amountPaid: 0,
+            deliveryFeePaid: false,
+            balanceDue: totalPrice,
+            paymentStatus: 'PENDING',
             totalPrice,
             buyerAgreementVersion: buyerAgreement.version,
             buyerAgreementAcceptedAt: buyerAgreement.acceptedAt,
@@ -261,10 +276,14 @@ const trackGuestOrder = async (req, res) => {
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
-// @desc    Invoice for an order (PDF, or ?format=json)
+// @desc    Invoice / order form for an order (PDF, or ?format=json)
 // @route   GET /api/orders/:id/invoice?phone=...|guestToken=...
+//          GET /api/orders/:id/order-form?phone=...|guestToken=...
 // @access  Owner/admin/vendor, or guest buyer by phone/token. No email needed.
-const getOrderInvoice = async (req, res) => {
+// The order form is a separate document from the invoice: it confirms
+// what was ordered, where it goes, the vendor delivery fee, what was
+// paid upfront, and the balance due on delivery (COD).
+const getOrderDocument = (kind) => async (req, res) => {
     try {
         const order = await Order.findById(req.params.id).catch(() => null);
         if (!order) return res.status(404).json({ message: 'Order not found' });
@@ -273,33 +292,57 @@ const getOrderInvoice = async (req, res) => {
         }
         await reconcileOrder(order);
         const view = await withManualContact(publicOrder(order), order);
+        const money = orderMoney(view);
         if (String(req.query?.format || '').toLowerCase() === 'json') {
-            return res.json({
-                invoiceNumber: view._id,
+            const common = {
                 orderId: view._id,
                 isGuest: view.isGuest,
                 buyer: { name: buyerName(order), phone: buyerPhone(order), email: buyerEmail(order) },
                 shippingAddress: view.shippingAddress || {},
+                deliveryAddress: view.shippingAddress || {},
                 orderItems: view.orderItems || [],
-                totalPrice: view.totalPrice,
+                itemsPrice: money.itemsPrice,
+                shippingPrice: money.shippingPrice,
+                deliveryFee: money.deliveryFee,
+                taxPrice: money.taxPrice,
+                discount: money.discount,
+                totalPrice: money.totalPrice,
+                amountPaid: money.amountPaid,
+                balanceDue: money.balanceDue,
+                deliveryFeePaid: money.deliveryFeePaid,
                 paymentMethod: view.paymentMethod || 'M-Pesa',
                 isPaid: Boolean(view.isPaid),
                 paidAt: view.paidAt || null,
                 status: view.status,
-                paymentStatus: view.paymentStatus || (view.isPaid ? 'PAID' : 'PENDING'),
-                invoiceStatus: view.invoiceStatus || (view.isPaid ? 'PAID' : 'PENDING'),
-                balanceDue: view.isPaid ? 0 : Number(view.totalPrice || 0),
+                paymentStatus: view.paymentStatus || (view.isPaid ? 'PAID' : (money.deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING')),
                 createdAt: view.createdAt,
                 sellerContact: view.sellerContact,
                 supportContact: view.supportContact,
                 manualInstructions: view.manualInstructions,
                 nextSteps: view.nextSteps,
                 notifications: view.notifications,
+            };
+            if (kind === 'order-form') {
+                return res.json({
+                    documentType: 'ORDER_FORM',
+                    orderFormNumber: view._id,
+                    amountPaidUpfront: money.amountPaid,
+                    balanceDueOnDelivery: money.balanceDue,
+                    ...common,
+                });
+            }
+            return res.json({
+                documentType: 'INVOICE',
+                invoiceNumber: view._id,
+                invoiceStatus: view.invoiceStatus || common.paymentStatus,
+                ...common,
             });
         }
-        return generateInvoice(view, res);
+        return kind === 'order-form' ? generateOrderForm(view, res) : generateInvoice(view, res);
     } catch (e) { return res.status(500).json({ message: e.message }); }
 };
+const getOrderInvoice = getOrderDocument('invoice');
+const getOrderForm = getOrderDocument('order-form');
 
 // @desc    Update order to paid (manual, admin only — route also enforces)
 // @route   PUT /api/orders/:id/pay
@@ -312,6 +355,10 @@ const updateOrderToPaid = async (req, res) => {
         if (!order.isPaid) {
             order.isPaid = true;
             order.paidAt = new Date().toISOString();
+            order.amountPaid = Number(order.totalPrice || 0);
+            order.deliveryFeePaid = true;
+            order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.balanceDue = 0;
             order.paymentResult = {
                 id: req.body.id,
                 status: req.body.status || 'completed',
@@ -334,11 +381,32 @@ const updateOrderToDelivered = async (req, res) => {
     const order = await Order.findById(req.params.id);
 
     if (order) {
-        if (!order.isPaid) return res.status(400).json({ message: 'Order has not been paid' });
+        const cod = isCashOnDelivery(order.paymentMethod);
+        const deliveryFee = orderDeliveryFee(order);
+        if (!order.isPaid) {
+            // COD orders may be delivered once the delivery fee was paid
+            // upfront (or there is no fee); the cash balance is collected
+            // at the door. Non-COD orders still require full payment.
+            if (!cod) return res.status(400).json({ message: 'Order has not been paid' });
+            if (deliveryFee > 0 && !order.deliveryFeePaid) {
+                return res.status(400).json({ message: 'Delivery fee has not been paid upfront for this Cash on Delivery order' });
+            }
+        }
         if (['completed', 'cancelled', 'Cancelled'].includes(order.status)) {
             return res.status(400).json({ message: `Order is already ${order.status}` });
         }
         order.status = 'delivered';
+        if (cod && !order.isPaid) {
+            // Cash balance collected on delivery: the order is now paid.
+            order.isPaid = true;
+            order.paidAt = new Date().toISOString();
+            order.amountPaid = Number(order.totalPrice || 0);
+            order.deliveryFeePaid = true;
+            order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.balanceDue = 0;
+            order.paymentStatus = 'PAID';
+            order.invoiceStatus = 'PAID';
+        }
         const updatedOrder = await Order.save(order);
         await notifyBuyerSms(buyerPhone(order),
             `Jeien: order ${orderRef(order)} has been delivered. Thank you for shopping with us!`);
@@ -472,6 +540,7 @@ module.exports = {
     getOrderById,
     trackGuestOrder,
     getOrderInvoice,
+    getOrderForm,
     canAccessOrder,
     updateOrderToPaid,
     updateOrderToDelivered,

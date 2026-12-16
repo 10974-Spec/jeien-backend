@@ -10,6 +10,7 @@ const sendSMS = require('../utils/sms');
 const { normalizePhone, hashOtp, generateOtp, verifyOtpHash, OTP_TTL_MS, MAX_ATTEMPTS } = require('../utils/vendorOtp');
 const { phoneOnlyVendorLogin } = require('../utils/vendorPhone');
 const { parseVendorAgreement } = require('../utils/agreements');
+const { parseDeliveryFee, MAX_DELIVERY_FEE } = require('../utils/delivery');
 
 // helper to fire-and-forget a notification
 const notify = (type, title, message, data = {}) =>
@@ -157,6 +158,7 @@ const getUserProfile = async (req, res) => {
             _id: user._id, name: user.name, email: user.email, role: user.role,
             phone: user.phone, isVerified: user.isVerified,
             storeName: user.storeName, storeDescription: user.storeDescription,
+            deliveryFee: user.deliveryFee ?? null,
             vendorStatus: user.vendorStatus, profileImage: user.profileImage,
         });
     } else {
@@ -172,7 +174,7 @@ const updateProfile = async (req, res) => {
         const user = await User.findById(req.user._id);
         if (!user) return res.status(404).json({ message: 'User not found' });
 
-        const { name, phone, storeName, storeDescription, profileImage } = req.body;
+        const { name, phone, storeName, storeDescription, profileImage, deliveryFee } = req.body;
         if (name !== undefined) user.name = name;
         if (phone !== undefined) {
             const normalizedPhone = normalizePhone(phone);
@@ -188,11 +190,22 @@ const updateProfile = async (req, res) => {
         if (storeName !== undefined) user.storeName = storeName;
         if (storeDescription !== undefined) user.storeDescription = storeDescription;
         if (profileImage !== undefined) user.profileImage = profileImage;
+        if (deliveryFee !== undefined) {
+            // Vendors set their own delivery fee (null clears it, falling
+            // back to the flat-rate setting). Validated for everyone so a
+            // bad value never silently saves; applied for vendors only.
+            const parsed = parseDeliveryFee(deliveryFee);
+            if (!parsed.ok) {
+                return res.status(400).json({ message: `Delivery fee must be a number between 0 and ${MAX_DELIVERY_FEE}` });
+            }
+            if (user.role === 'vendor') user.deliveryFee = parsed.value;
+        }
 
         const saved = await User.save(user);
         res.json({
             _id: saved._id, name: saved.name, email: saved.email, role: saved.role,
             phone: saved.phone, storeName: saved.storeName, storeDescription: saved.storeDescription,
+            deliveryFee: saved.deliveryFee ?? null,
             profileImage: saved.profileImage, token: generateToken(saved._id),
         });
     } catch (err) {

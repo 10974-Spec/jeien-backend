@@ -23,12 +23,14 @@ const app = express();
 // Security
 app.use(helmet({ contentSecurityPolicy: false }));
 
-// CORS
+// CORS. Idempotency-Key must be allowed: the frontend sends it on
+// POST /api/orders and /api/payments/stkpush, and without it the browser
+// preflight blocks those requests ("Order Failed / Failed to fetch").
 app.use(cors({
     origin: true,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Guest-Token', 'X-Guest-Phone']
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Guest-Token', 'X-Guest-Phone', 'Idempotency-Key']
 }));
 
 // Rate Limiting

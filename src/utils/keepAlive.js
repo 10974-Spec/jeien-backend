@@ -1,10 +1,11 @@
 /**
  * keepAlive.js
  *
- * Prevents Render.com free-tier spin-down by pinging the server's own
- * health-check endpoint every 14 minutes (Render idles after ~15 min).
- *
- * Only runs in production so it doesn't interfere with local dev.
+ * The backend runs on Scaleway under PM2 now — it does not spin down, so
+ * the old Render free-tier self-ping (which was hitting a dead Render
+ * service and logging 503s) is gone. This is a no-op unless KEEPALIVE_URL
+ * is explicitly set in the environment, in which case that URL is pinged
+ * every 14 minutes.
  */
 
 const https = require('https');
@@ -12,10 +13,23 @@ const http  = require('http');
 
 const PING_INTERVAL_MS = 14 * 60 * 1000; // 14 minutes
 
+// Only an explicit, valid http(s) KEEPALIVE_URL enables pinging.
+function resolveKeepAliveUrl(env = process.env) {
+    const raw = String(env.KEEPALIVE_URL || '').trim();
+    if (!raw) return null;
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        return url.toString();
+    } catch (_) {
+        return null;
+    }
+}
+
 function pingServer(url) {
     const lib = url.startsWith('https') ? https : http;
     const req = lib.get(url, (res) => {
-        console.log(`[KeepAlive] Ping → ${url} — HTTP ${res.statusCode}`);
+        console.log(`[KeepAlive] Ping \u2192 ${url} — HTTP ${res.statusCode}`);
         res.resume(); // drain body so socket is released
     });
 
@@ -30,25 +44,24 @@ function pingServer(url) {
 }
 
 /**
- * Start the keep-alive loop.
- * Renders injects RENDER_EXTERNAL_URL automatically in its environment.
+ * Start the keep-alive loop if KEEPALIVE_URL is set; otherwise no-op.
+ * Returns the interval handle, or null when disabled.
  */
 function startKeepAlive() {
-    if (process.env.NODE_ENV !== 'production') {
-        console.log('[KeepAlive] Skipped — not in production.');
-        return;
+    const url = resolveKeepAliveUrl();
+    if (!url) {
+        console.log('[KeepAlive] Disabled — KEEPALIVE_URL not set (Scaleway/PM2 does not spin down).');
+        return null;
     }
 
-    const base = (process.env.RENDER_EXTERNAL_URL || 'https://jeien-backend.onrender.com')
-        .replace(/\/$/, '');
-    const url = `${base}/`;
-
-    console.log(`[KeepAlive] Started — pinging every ${PING_INTERVAL_MS / 60_000} min`);
+    console.log(`[KeepAlive] Started — pinging ${url} every ${PING_INTERVAL_MS / 60_000} min`);
 
     // Immediate ping on boot to warm the DB connection pool fast
     pingServer(url);
 
-    setInterval(() => pingServer(url), PING_INTERVAL_MS);
+    const timer = setInterval(() => pingServer(url), PING_INTERVAL_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    return timer;
 }
 
-module.exports = { startKeepAlive };
+module.exports = { startKeepAlive, resolveKeepAliveUrl };

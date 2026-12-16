@@ -1,4 +1,7 @@
-const axios = require('axios');
+const { darajaPost, formatDarajaError, describeDarajaError } = require('../utils/darajaHttp');
+const {
+    isCashOnDelivery, orderDeliveryFee, orderBalanceDue, applyPaymentToOrder, round2,
+} = require('../utils/delivery');
 const getMpesaToken = require('../utils/mpesaToken');
 const sendSMS = require('../utils/sms');
 const Payment = require('../models/Payment');
@@ -79,7 +82,21 @@ const initiateStkPush = async (req, res) => {
     if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
         return res.status(400).json({ message: `Order is ${order.status}` });
     }
-    const amount = Math.ceil(Number(order.totalPrice));
+    // Cash on Delivery: only the vendor delivery fee is paid upfront via
+    // M-Pesa (purpose 'delivery'); the balance is cash on delivery. Every
+    // other method pays the full total (purpose 'full'). Amounts are
+    // server-derived either way — a client amount is never trusted.
+    const cod = isCashOnDelivery(order.paymentMethod);
+    const deliveryFee = orderDeliveryFee(order);
+    const purpose = cod ? 'delivery' : 'full';
+    if (cod && order.deliveryFeePaid) {
+        return res.status(400).json({ message: 'Delivery fee already paid upfront. Pay the balance in cash on delivery.' });
+    }
+    if (cod && !(deliveryFee > 0)) {
+        return res.status(400).json({ message: 'No delivery fee to pay upfront for this order. Pay the full amount in cash on delivery.' });
+    }
+    const chargeAmount = cod ? deliveryFee : Number(order.totalPrice);
+    const amount = Math.ceil(chargeAmount);
     if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ message: 'Order total is not payable' });
 
     try {
@@ -103,7 +120,7 @@ const initiateStkPush = async (req, res) => {
         // THIS backend (an http:// URL gets a 301 redirect from nginx, which
         // Safaricom does not follow for POST callbacks, and a stale domain
         // means the callback never arrives here at all).
-        console.log(`[M-Pesa] STK push for order ${orderId}, callback URL: ${callbackUrl}`);
+        console.log(`[M-Pesa] STK push for order ${orderId} (purpose=${purpose}, amount=${amount}), callback URL: ${callbackUrl}`);
 
         const stkUrl =
             process.env.MPESA_ENV === 'production'
@@ -121,10 +138,12 @@ const initiateStkPush = async (req, res) => {
             PhoneNumber: darajaPhone,
             CallBackURL: callbackUrl,
             AccountReference: `Order ${orderId}`,
-            TransactionDesc: 'Payment for Order',
+            TransactionDesc: cod ? 'Delivery fee for Order' : 'Payment for Order',
         };
 
-        const response = await axios.post(stkUrl, data, {
+        // darajaPost falls back default -> IPv6 -> IPv4 on network errors
+        // (production host has no IPv4 route; IPv6 reaches Daraja).
+        const response = await darajaPost(stkUrl, data, {
             headers: {
                 Authorization: `Bearer ${token}`,
             },
@@ -138,7 +157,8 @@ const initiateStkPush = async (req, res) => {
             phoneNumber: darajaPhone,
             checkoutRequestID: response.data.CheckoutRequestID,
             merchantRequestID: response.data.MerchantRequestID,
-            status: 'pending'
+            status: 'pending',
+            purpose
         });
 
         // Developer Mode webock bypass to trigger SMS automatically locally
@@ -176,7 +196,11 @@ const initiateStkPush = async (req, res) => {
         res.json({
             ...response.data,
             orderId, phoneNumber: normalizedPhone,
-            message: `M-Pesa STK prompt sent to ${normalizedPhone}. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`,
+            purpose, amount, deliveryFee,
+            balanceDue: cod ? round2(Math.max(0, Number(order.totalPrice || 0) - deliveryFee)) : 0,
+            message: cod
+                ? `M-Pesa STK prompt sent to ${normalizedPhone} for the delivery fee of KSh ${amount}. Pay the balance in cash on delivery. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`
+                : `M-Pesa STK prompt sent to ${normalizedPhone}. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`,
             sellerContact: manual.sellers,
             supportContact: manual.support,
             manualInstructions: manual.manualInstructions,
@@ -184,8 +208,8 @@ const initiateStkPush = async (req, res) => {
             notifications: manual.notifications,
         });
     } catch (error) {
-        console.error('STK Push Error:', error.response?.data || error.message);
-        res.status(500).json({ message: 'STK Push failed', error: error.response?.data || error.message });
+        console.error('STK Push Error:', formatDarajaError(error));
+        res.status(500).json({ message: 'STK Push failed', error: error.response?.data || describeDarajaError(error).message });
     }
 };
 
@@ -217,14 +241,13 @@ const mpesaCallback = async (req, res) => {
             // Reconcile instead of short-circuiting, or the order would stay
             // PENDING/Unpaid forever despite the customer having paid.
             const existingOrder = await Order.findById(payment.order);
-            if (existingOrder && !existingOrder.isPaid) {
-                existingOrder.isPaid = true;
-                existingOrder.paidAt = existingOrder.paidAt || new Date().toISOString();
-                if (!existingOrder.status || String(existingOrder.status).toLowerCase() === 'pending') existingOrder.status = 'paid';
-                existingOrder.paymentStatus = 'PAID';
-                existingOrder.invoiceStatus = 'PAID';
+            const needsApply = existingOrder && (payment.purpose === 'delivery'
+                ? !existingOrder.deliveryFeePaid
+                : !existingOrder.isPaid);
+            if (needsApply) {
+                applyPaymentToOrder(existingOrder, payment, payment.amount);
                 await Order.save(existingOrder);
-                console.log(`[M-Pesa] Reconciled order ${existingOrder._id} to PAID on duplicate callback`);
+                console.log(`[M-Pesa] Reconciled order ${existingOrder._id} (${payment.purpose || 'full'} payment) on duplicate callback: paymentStatus=${existingOrder.paymentStatus}`);
             }
             return res.json({ result: 'already_processed' });
         }
@@ -256,22 +279,23 @@ const mpesaCallback = async (req, res) => {
             payment.resultDesc = ResultDesc;
             await Payment.save(payment);
 
-            // Update Order
+            // Update Order, purpose-aware: a COD delivery payment marks
+            // the delivery fee paid and adds to amountPaid, but does NOT
+            // mark the order paid — the balance is cash on delivery.
             const order = await Order.findById(payment.order);
             if (order) {
-                order.isPaid = true;
-                order.paidAt = new Date().toISOString();
-                order.paymentResult = {
-                    id: mpesaReceiptItem?.Value,
-                    status: 'completed',
-                    update_time: new Date().toISOString(),
-                    email_address: buyerEmail(order) || '', // guests may have no email; never fabricate one
-                };
-                if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
-                order.paymentStatus = 'PAID';
-                order.invoiceStatus = 'PAID';
+                applyPaymentToOrder(order, payment, paidAmount ?? payment.amount);
+                if (order.isPaid) {
+                    order.paidAt = order.paidAt || new Date().toISOString();
+                    order.paymentResult = {
+                        id: mpesaReceiptItem?.Value,
+                        status: 'completed',
+                        update_time: new Date().toISOString(),
+                        email_address: buyerEmail(order) || '', // guests may have no email; never fabricate one
+                    };
+                }
                 await Order.save(order);
-                console.log(`[M-Pesa] Order ${order._id} marked PAID (receipt ${mpesaReceiptItem?.Value || 'n/a'})`);
+                console.log(`[M-Pesa] Order ${order._id} ${payment.purpose === 'delivery' ? 'delivery fee PAID' : 'marked PAID'} (receipt ${mpesaReceiptItem?.Value || 'n/a'}, paymentStatus=${order.paymentStatus}, balanceDue=${order.balanceDue})`);
 
                 // Format Phone Number for SMS (ensure starting with +)
                 const rawPhone = payment.phoneNumber?.toString() || buyerPhone(order);
@@ -281,7 +305,9 @@ const mpesaCallback = async (req, res) => {
                     else if (smsPhone.startsWith('254')) smsPhone = '+' + smsPhone;
                     else if (!smsPhone.startsWith('+')) smsPhone = '+' + smsPhone;
 
-                    const msg = `Dear customer, your Jeien order ${order._id.toString().slice(-8).toUpperCase()} of KSh ${payment.amount} has been paid successfully. Please contact the seller manually to confirm delivery. Thank you!`;
+                    const msg = payment.purpose === 'delivery'
+                        ? `Dear customer, the delivery fee of KSh ${payment.amount} for your Jeien order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the balance of KSh ${order.balanceDue} in cash on delivery, and contact the seller manually to confirm delivery. Thank you!`
+                        : `Dear customer, your Jeien order ${order._id.toString().slice(-8).toUpperCase()} of KSh ${payment.amount} has been paid successfully. Please contact the seller manually to confirm delivery. Thank you!`;
                     // Fail-soft + skipped when SMS is not configured.
                     try { await sendSMS(smsPhone, msg); } catch (_) {}
                 }
@@ -319,12 +345,18 @@ const getPaymentStatus = async (req, res) => {
             status: order.status,
             isPaid: Boolean(order.isPaid),
             paidAt: order.paidAt || null,
-            paymentStatus: order.paymentStatus || (order.isPaid ? 'PAID' : 'PENDING'),
-            invoiceStatus: order.invoiceStatus || (order.isPaid ? 'PAID' : 'PENDING'),
+            paymentStatus: order.paymentStatus || (order.isPaid ? 'PAID' : (order.deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING')),
+            invoiceStatus: order.invoiceStatus || order.paymentStatus || (order.isPaid ? 'PAID' : 'PENDING'),
             totalPrice: order.totalPrice,
+            deliveryFee: orderDeliveryFee(order),
+            shippingPrice: orderDeliveryFee(order),
+            amountPaid: order.amountPaid ?? (order.isPaid ? order.totalPrice : 0),
+            balanceDue: orderBalanceDue(order),
+            deliveryFeePaid: Boolean(order.deliveryFeePaid || order.isPaid),
             buyerPhone: buyerPhone(order),
             latestPayment: latest ? {
                 status: latest.status, amount: latest.amount,
+                purpose: latest.purpose || 'full',
                 phoneNumber: latest.phoneNumber,
                 mpesaReceiptNumber: latest.mpesaReceiptNumber || null,
             } : null,

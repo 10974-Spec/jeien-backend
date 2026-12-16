@@ -1,9 +1,23 @@
 const { pool } = require('../config/db');
 const { ensureGuestSchema } = require('../utils/guestCheckout');
 const { ensureAgreementSchema } = require('../utils/agreements');
+const { ensureDeliverySchema, round2 } = require('../utils/delivery');
 
 const rowToOrder = (row) => {
     if (!row) return null;
+    // Money breakdown. Old rows predate these columns: shipping defaults
+    // to 0 and itemsPrice falls back to total - shipping.
+    const totalPrice = parseFloat(row.total_price || 0);
+    const shippingPrice = row.shipping_price === null || row.shipping_price === undefined
+        ? 0 : parseFloat(row.shipping_price || 0);
+    const itemsPrice = row.items_price === null || row.items_price === undefined
+        ? round2(Math.max(0, totalPrice - shippingPrice)) : parseFloat(row.items_price || 0);
+    const isPaid = Boolean(row.is_paid);
+    let amountPaid = parseFloat(row.amount_paid || 0);
+    if (!Number.isFinite(amountPaid) || amountPaid < 0) amountPaid = 0;
+    if (isPaid && totalPrice > amountPaid) amountPaid = totalPrice;
+    const deliveryFeePaid = Boolean(row.delivery_fee_paid) || isPaid;
+    const paymentStatus = isPaid ? 'PAID' : (deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING');
     return {
         _id: row.id, id: row.id,
         user: row.user_id,
@@ -11,15 +25,24 @@ const rowToOrder = (row) => {
         shippingAddress: row.shipping_address || {},
         paymentMethod: row.payment_method,
         paymentResult: row.payment_result || {},
-        totalPrice: parseFloat(row.total_price || 0),
+        totalPrice,
+        itemsPrice,
+        shippingPrice,
+        deliveryFee: shippingPrice,
+        taxPrice: parseFloat(row.tax_price || 0),
+        discount: parseFloat(row.discount || 0),
+        amountPaid: round2(amountPaid),
+        balanceDue: isPaid ? 0 : round2(Math.max(0, totalPrice - amountPaid)),
+        deliveryFeePaid,
+        deliveryPaidAt: row.delivery_paid_at || null,
         isPaid: row.is_paid,
         paidAt: row.paid_at,
         // Invoice truth is is_paid: paid+pending reads 'paid', and an unpaid
         // row can never read 'paid' (admin status edits included).
         status: row.is_paid && (!row.status || String(row.status).toLowerCase()==='pending') ? 'paid'
             : (!row.is_paid && String(row.status).toLowerCase()==='paid' ? 'pending' : row.status),
-        paymentStatus: row.is_paid ? 'PAID' : 'PENDING',
-        invoiceStatus: row.is_paid ? 'PAID' : 'PENDING',
+        paymentStatus,
+        invoiceStatus: paymentStatus,
         createdAt: row.created_at, updatedAt: row.updated_at,
         // guest checkout (phone + shipping address, email optional)
         isGuest: row.is_guest === true || !row.user_id,
@@ -85,6 +108,7 @@ async function attachItems(orders, populateProduct = false, populateVendor = fal
 
 const Order = {
     async findById(id, opts = {}) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             `SELECT o.*, u.name AS user_name, u.email AS user_email, u.phone AS user_phone
              FROM orders o LEFT JOIN users u ON o.user_id = u.id
@@ -101,6 +125,7 @@ const Order = {
         return withItems;
     },
     async find(filter = {}) {
+        await ensureDeliverySchema(pool);
         let query = `SELECT o.*, u.name AS user_name, u.email AS user_email, u.phone AS user_phone
                      FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE 1=1`;
         const values = [];
@@ -133,15 +158,17 @@ const Order = {
         return attachItems(orders);
     },
     async create(data) {
-        await ensureGuestSchema(pool); await ensureAgreementSchema(pool);
+        await ensureGuestSchema(pool); await ensureAgreementSchema(pool); await ensureDeliverySchema(pool);
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
             const { rows } = await client.query(
                 `INSERT INTO orders (user_id, shipping_address, payment_method, total_price, status,
                      guest_name, guest_phone, guest_email, guest_token_hash, is_guest,
-                     buyer_agreement_version, buyer_agreement_accepted_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+                     buyer_agreement_version, buyer_agreement_accepted_at,
+                     items_price, shipping_price, tax_price, discount, amount_paid,
+                     delivery_fee_paid, delivery_paid_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
                 [
                     data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
@@ -150,6 +177,11 @@ const Order = {
                     data.guestEmail || null, data.guestTokenHash || null,
                     Boolean(data.isGuest || !data.user),
                     data.buyerAgreementVersion || null, data.buyerAgreementAcceptedAt || null,
+                    data.itemsPrice ?? null,
+                    data.shippingPrice ?? data.deliveryFee ?? 0,
+                    data.taxPrice || 0, data.discount || 0,
+                    data.amountPaid || 0,
+                    Boolean(data.deliveryFeePaid), data.deliveryPaidAt || null,
                 ]
             );
             const order = rowToOrder(rows[0]);
@@ -171,14 +203,24 @@ const Order = {
         }
     },
     async save(order) {
+        await ensureDeliverySchema(pool);
+        const shippingPrice = order.shippingPrice ?? order.deliveryFee ?? 0;
         const { rows } = await pool.query(
             `UPDATE orders SET payment_method=$1, payment_result=$2, total_price=$3,
-             is_paid=$4, paid_at=$5, status=$6, updated_at=NOW()
-             WHERE id=$7 RETURNING *`,
+             is_paid=$4, paid_at=$5, status=$6,
+             items_price=$7, shipping_price=$8, tax_price=$9, discount=$10,
+             amount_paid=$11, delivery_fee_paid=$12, delivery_paid_at=$13,
+             updated_at=NOW()
+             WHERE id=$14 RETURNING *`,
             [
                 order.paymentMethod, JSON.stringify(order.paymentResult || {}),
                 order.totalPrice, order.isPaid || false, order.paidAt || null,
-                order.status, order._id,
+                order.status,
+                order.itemsPrice ?? null, shippingPrice,
+                order.taxPrice || 0, order.discount || 0,
+                order.amountPaid || 0, Boolean(order.deliveryFeePaid),
+                order.deliveryPaidAt || null,
+                order._id,
             ]
         );
         const updated = rowToOrder(rows[0]);
