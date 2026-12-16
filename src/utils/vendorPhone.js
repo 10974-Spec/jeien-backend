@@ -98,6 +98,8 @@ const buildQuickProduct = ({ body = {}, files = [], vendorId }) => {
   if (!Number.isFinite(price) || price <= 0 || price > 100000000) throw Object.assign(new Error('Enter a valid price in KSh'), { status: 400 });
   if (!allImages.length) throw Object.assign(new Error('Add at least one product photo'), { status: 400 });
   const stock = body.stock === undefined || body.stock === '' ? 1 : Number(body.stock);
+  const volumeLitres = body.volumeLitres === undefined || body.volumeLitres === '' ? 0 : Number(body.volumeLitres);
+  if (!Number.isFinite(volumeLitres) || volumeLitres < 0 || volumeLitres > 100000) throw Object.assign(new Error('Product volume must be between 0 and 100000 litres'), { status: 400 });
   if (!Number.isInteger(stock) || stock < 0 || stock > 1000000) throw Object.assign(new Error('Enter a valid stock quantity'), { status: 400 });
   return {
     name: name.slice(0, 255),
@@ -105,6 +107,7 @@ const buildQuickProduct = ({ body = {}, files = [], vendorId }) => {
     description: description.slice(0, 5000),
     category: (typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'General').slice(0, 255),
     stock,
+    volumeLitres,
     images: allImages,
     vendor: vendorId,
     isApproved: false,

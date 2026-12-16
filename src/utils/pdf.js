@@ -83,6 +83,13 @@ const documentLines = (order = {}, kind = 'invoice') => {
     ];
     if (money.discount > 0) lines.push(`Discount: -${kes(money.discount)}`);
     if (money.taxPrice > 0) lines.push(`Tax: ${kes(money.taxPrice)}`);
+    if (Number(order.deliveryDistanceKm) > 0) lines.push(`Delivery distance: ${Number(order.deliveryDistanceKm)} km`);
+    if (Number(order.deliveryVolumeLitres) > 0) lines.push(`Product volume: ${Number(order.deliveryVolumeLitres)} litres`);
+    for (const b of (Array.isArray(order.deliveryBreakdown) ? order.deliveryBreakdown : [])) {
+        if (b && (b.distanceFee > 0 || b.volumeFee > 0)) {
+            lines.push(`Delivery (${b.storeName || 'vendor'}): base ${kes(b.baseFee)} + distance ${kes(b.distanceFee)} + volume ${kes(b.volumeFee)} = ${kes(b.fee)}`);
+        }
+    }
     lines.push(
         `Delivery fee (vendor): ${kes(money.deliveryFee)}`,
         `Total: ${kes(money.totalPrice)}`,

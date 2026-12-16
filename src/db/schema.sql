@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS users (
     vendor_status VARCHAR(20) DEFAULT 'pending' CHECK (vendor_status IN ('pending', 'approved', 'rejected', 'suspended')),
     -- Vendor's own delivery fee; NULL = not set (flat_rate_shipping_fee fallback)
     delivery_fee NUMERIC(12,2),
+    delivery_fee_per_km NUMERIC(12,2),
+    delivery_fee_per_litre NUMERIC(12,2),
     password_reset_token TEXT,
     password_reset_expires TIMESTAMPTZ,
     password_reset_reason TEXT,
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS products (
     sales_type VARCHAR(20) DEFAULT 'retail' CHECK (sales_type IN ('retail', 'wholesale', 'both')),
     wholesale_price NUMERIC(12,2),
     wholesale_min_qty INTEGER DEFAULT 5,
+    volume_litres NUMERIC(12,3) DEFAULT 0,
     is_active BOOLEAN DEFAULT true,
     is_approved BOOLEAN DEFAULT false,
     is_featured BOOLEAN DEFAULT false,
@@ -89,6 +92,9 @@ CREATE TABLE IF NOT EXISTS orders (
     amount_paid NUMERIC(12,2) DEFAULT 0,
     delivery_fee_paid BOOLEAN DEFAULT false,
     delivery_paid_at TIMESTAMPTZ,
+    delivery_distance_km NUMERIC(12,2) DEFAULT 0,
+    delivery_volume_litres NUMERIC(12,3) DEFAULT 0,
+    delivery_breakdown JSONB DEFAULT '[]',
     is_paid BOOLEAN DEFAULT false,
     paid_at TIMESTAMPTZ,
     status VARCHAR(30) DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded', 'Cancelled')),
@@ -306,6 +312,12 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS amount_paid NUMERIC(12,2) DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee_paid BOOLEAN DEFAULT false;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_paid_at TIMESTAMPTZ;
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS purpose VARCHAR(20) DEFAULT 'full';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee_per_km NUMERIC(12,2);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee_per_litre NUMERIC(12,2);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS volume_litres NUMERIC(12,3) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(12,2) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_volume_litres NUMERIC(12,3) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_breakdown JSONB DEFAULT '[]';
 -- Agreement columns (also applied lazily via ensureAgreementSchema).
 ALTER TABLE users ADD COLUMN IF NOT EXISTS vendor_agreement_version VARCHAR(32);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS vendor_agreement_accepted_at TIMESTAMPTZ;

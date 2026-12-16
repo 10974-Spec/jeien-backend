@@ -35,6 +35,9 @@ const rowToOrder = (row) => {
         balanceDue: isPaid ? 0 : round2(Math.max(0, totalPrice - amountPaid)),
         deliveryFeePaid,
         deliveryPaidAt: row.delivery_paid_at || null,
+        deliveryDistanceKm: parseFloat(row.delivery_distance_km || 0),
+        deliveryVolumeLitres: parseFloat(row.delivery_volume_litres || 0),
+        deliveryBreakdown: Array.isArray(row.delivery_breakdown) ? row.delivery_breakdown : [],
         isPaid: row.is_paid,
         paidAt: row.paid_at,
         // Invoice truth is is_paid: paid+pending reads 'paid', and an unpaid
@@ -167,8 +170,9 @@ const Order = {
                      guest_name, guest_phone, guest_email, guest_token_hash, is_guest,
                      buyer_agreement_version, buyer_agreement_accepted_at,
                      items_price, shipping_price, tax_price, discount, amount_paid,
-                     delivery_fee_paid, delivery_paid_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
+                     delivery_fee_paid, delivery_paid_at,
+                     delivery_distance_km, delivery_volume_litres, delivery_breakdown)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) RETURNING *`,
                 [
                     data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
@@ -182,6 +186,8 @@ const Order = {
                     data.taxPrice || 0, data.discount || 0,
                     data.amountPaid || 0,
                     Boolean(data.deliveryFeePaid), data.deliveryPaidAt || null,
+                    data.deliveryDistanceKm || 0, data.deliveryVolumeLitres || 0,
+                    JSON.stringify(data.deliveryBreakdown || []),
                 ]
             );
             const order = rowToOrder(rows[0]);
@@ -210,8 +216,9 @@ const Order = {
              is_paid=$4, paid_at=$5, status=$6,
              items_price=$7, shipping_price=$8, tax_price=$9, discount=$10,
              amount_paid=$11, delivery_fee_paid=$12, delivery_paid_at=$13,
+             delivery_distance_km=$14, delivery_volume_litres=$15, delivery_breakdown=$16,
              updated_at=NOW()
-             WHERE id=$14 RETURNING *`,
+             WHERE id=$17 RETURNING *`,
             [
                 order.paymentMethod, JSON.stringify(order.paymentResult || {}),
                 order.totalPrice, order.isPaid || false, order.paidAt || null,
@@ -220,6 +227,8 @@ const Order = {
                 order.taxPrice || 0, order.discount || 0,
                 order.amountPaid || 0, Boolean(order.deliveryFeePaid),
                 order.deliveryPaidAt || null,
+                order.deliveryDistanceKm || 0, order.deliveryVolumeLitres || 0,
+                JSON.stringify(order.deliveryBreakdown || []),
                 order._id,
             ]
         );

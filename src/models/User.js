@@ -19,6 +19,10 @@ const rowToUser = (row) => {
         // Vendor's own delivery fee; null = not set (flat-rate fallback).
         deliveryFee: row.delivery_fee === null || row.delivery_fee === undefined
             ? null : parseFloat(row.delivery_fee),
+        deliveryFeePerKm: row.delivery_fee_per_km === null || row.delivery_fee_per_km === undefined
+            ? null : parseFloat(row.delivery_fee_per_km),
+        deliveryFeePerLitre: row.delivery_fee_per_litre === null || row.delivery_fee_per_litre === undefined
+            ? null : parseFloat(row.delivery_fee_per_litre),
         vendorAgreementVersion: row.vendor_agreement_version || null,
         vendorAgreementAcceptedAt: row.vendor_agreement_accepted_at || null,
         passwordResetToken: row.password_reset_token,
@@ -93,8 +97,9 @@ const User = {
         const { rows } = await pool.query(
             `INSERT INTO users (name, email, password, phone, profile_image, role, is_verified,
              store_name, store_description, store_logo, store_banner, id_number, id_image, vendor_status,
-             vendor_agreement_version, vendor_agreement_accepted_at, delivery_fee)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+             vendor_agreement_version, vendor_agreement_accepted_at, delivery_fee,
+             delivery_fee_per_km, delivery_fee_per_litre)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
             [
                 data.name, data.email || null, data.password || null, data.phone || null,
                 data.profileImage || '', data.role || 'user', data.isVerified || false,
@@ -104,6 +109,7 @@ const User = {
                 data.vendorStatus || 'pending',
                 data.vendorAgreementVersion || null, data.vendorAgreementAcceptedAt || null,
                 data.deliveryFee ?? null,
+                data.deliveryFeePerKm ?? null, data.deliveryFeePerLitre ?? null,
             ]
         );
         return rowToUser(rows[0]);
@@ -116,8 +122,8 @@ const User = {
              store_banner=$11, id_number=$12, id_image=$13, vendor_status=$14,
              password_reset_token=$15, password_reset_expires=$16, password_reset_reason=$17,
              followers_count=$18, vendor_agreement_version=$19, vendor_agreement_accepted_at=$20,
-             delivery_fee=$21, updated_at=NOW()
-             WHERE id=$22 RETURNING *`,
+             delivery_fee=$21, delivery_fee_per_km=$22, delivery_fee_per_litre=$23, updated_at=NOW()
+             WHERE id=$24 RETURNING *`,
             [
                 user.name, user.email || null, user.password || null, user.phone || null,
                 user.profileImage || '', user.role, user.isVerified || false,
@@ -131,6 +137,7 @@ const User = {
                 user.followersCount || 0,
                 user.vendorAgreementVersion || null, user.vendorAgreementAcceptedAt || null,
                 user.deliveryFee ?? null,
+                user.deliveryFeePerKm ?? null, user.deliveryFeePerLitre ?? null,
                 user._id,
             ]
         );
@@ -145,6 +152,7 @@ const User = {
             vendorStatus: 'vendor_status', isVerified: 'is_verified',
             name: 'name', email: 'email', phone: 'phone', role: 'role',
             storeName: 'store_name', deliveryFee: 'delivery_fee',
+            deliveryFeePerKm: 'delivery_fee_per_km', deliveryFeePerLitre: 'delivery_fee_per_litre',
         };
         const sets = [];
         const values = [];
