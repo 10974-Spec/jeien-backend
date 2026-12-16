@@ -307,7 +307,7 @@ const loadModel = (rel) => {
     assert.strictEqual(r.body.amountPaid, 0);
     assert.strictEqual(r.body.balanceDue, 1400);
     assert.strictEqual(r.body.deliveryFeePaid, false);
-    const codOrder = state.orders.get(r.body._id);
+    let codOrder = state.orders.get(r.body._id);
     console.log('PASS order create: distinct-vendor delivery fee server-computed');
 
     // ---- Order creation with manual distance/volume delivery space ----
@@ -359,6 +359,7 @@ const loadModel = (rel) => {
     });
     assert.strictEqual(r.code, 201, JSON.stringify(r.body));
     assert.strictEqual(r.body.deliveryFee, 350);
+    codOrder = state.orders.get(r.body._id);
     console.log('PASS order create manual delivery: distance/volume fee, breakdown stored, invalid rejected');
 
     // ---- STK push: COD charges only the delivery fee, purpose=delivery ----
