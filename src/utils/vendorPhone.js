@@ -100,6 +100,8 @@ const buildQuickProduct = ({ body = {}, files = [], vendorId }) => {
   const stock = body.stock === undefined || body.stock === '' ? 1 : Number(body.stock);
   const volumeLitres = body.volumeLitres === undefined || body.volumeLitres === '' ? 0 : Number(body.volumeLitres);
   if (!Number.isFinite(volumeLitres) || volumeLitres < 0 || volumeLitres > 100000) throw Object.assign(new Error('Product volume must be between 0 and 100000 litres'), { status: 400 });
+  const weightKg = body.weightKg === undefined || body.weightKg === '' ? 0 : Number(body.weightKg);
+  if (!Number.isFinite(weightKg) || weightKg < 0 || weightKg > 100000) throw Object.assign(new Error('Product weight must be between 0 and 100000 kg'), { status: 400 });
   if (!Number.isInteger(stock) || stock < 0 || stock > 1000000) throw Object.assign(new Error('Enter a valid stock quantity'), { status: 400 });
   return {
     name: name.slice(0, 255),
@@ -108,6 +110,7 @@ const buildQuickProduct = ({ body = {}, files = [], vendorId }) => {
     category: (typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'General').slice(0, 255),
     stock,
     volumeLitres,
+    weightKg,
     images: allImages,
     vendor: vendorId,
     isApproved: false,

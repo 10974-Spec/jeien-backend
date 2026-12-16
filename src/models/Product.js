@@ -20,6 +20,8 @@ const rowToProduct = (row) => {
         wholesaleMinQty: row.wholesale_min_qty,
         volumeLitres: row.volume_litres === null || row.volume_litres === undefined
             ? 0 : parseFloat(row.volume_litres),
+        weightKg: row.weight_kg === null || row.weight_kg === undefined
+            ? 0 : parseFloat(row.weight_kg),
         isActive: row.is_active,
         isApproved: row.is_approved,
         isFeatured: row.is_featured,
@@ -154,8 +156,8 @@ const Product = {
         const { rows } = await pool.query(
             `INSERT INTO products (vendor_id, name, description, price, original_price, category,
              stock, images, colors, sizes, tags, sales_type, wholesale_price, wholesale_min_qty,
-             is_active, is_approved, is_featured, volume_litres)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
+             is_active, is_approved, is_featured, volume_litres, weight_kg)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
             [
                 data.vendor, data.name, data.description, data.price,
                 data.originalPrice || null, data.category, data.stock || 0,
@@ -164,6 +166,7 @@ const Product = {
                 data.wholesaleMinQty || 5, data.isActive !== false,
                 data.isApproved || false, data.isFeatured || false,
                 Math.max(0, Number(data.volumeLitres) || 0),
+                Math.max(0, Number(data.weightKg) || 0),
             ]
         );
         return rowToProduct(rows[0]);
@@ -174,8 +177,8 @@ const Product = {
             `UPDATE products SET name=$1, description=$2, price=$3, original_price=$4,
              category=$5, stock=$6, images=$7, colors=$8, sizes=$9, tags=$10, sales_type=$11,
              wholesale_price=$12, wholesale_min_qty=$13, is_active=$14, is_approved=$15,
-             is_featured=$16, volume_litres=$17, updated_at=NOW()
-             WHERE id=$18 RETURNING *`,
+             is_featured=$16, volume_litres=$17, weight_kg=$18, updated_at=NOW()
+             WHERE id=$19 RETURNING *`,
             [
                 product.name, product.description, product.price, product.originalPrice || null,
                 product.category, product.stock, product.images || [], product.colors || [],
@@ -183,7 +186,8 @@ const Product = {
                 product.wholesalePrice || null, product.wholesaleMinQty || 5,
                 product.isActive !== false, product.isApproved || false,
                 product.isFeatured || false,
-                Math.max(0, Number(product.volumeLitres) || 0), product._id,
+                Math.max(0, Number(product.volumeLitres) || 0),
+                Math.max(0, Number(product.weightKg) || 0), product._id,
             ]
         );
         return rowToProduct(rows[0]);

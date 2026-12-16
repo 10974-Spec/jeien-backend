@@ -291,6 +291,12 @@ const createAdminProduct = async (req, res) => {
     try {
         const { name, description, price, category, stock, images, colors, sizes, tags, salesType, wholesalePrice, wholesaleMinQty } = req.body;
         if (!name || !price || !category) return res.status(400).json({ message: 'Name, price and category are required' });
+        for (const [field, label] of [['volumeLitres', 'volume'], ['weightKg', 'weight']]) {
+            const v = req.body[field];
+            if (v !== undefined && v !== '' && (!Number.isFinite(Number(v)) || Number(v) < 0 || Number(v) > 100000)) {
+                return res.status(400).json({ message: `Product ${label} must be between 0 and 100000` });
+            }
+        }
 
         const product = await Product.create({
             name,
@@ -306,6 +312,8 @@ const createAdminProduct = async (req, res) => {
             salesType: salesType || 'retail',
             wholesalePrice: wholesalePrice ? Number(wholesalePrice) : undefined,
             wholesaleMinQty: wholesaleMinQty ? Number(wholesaleMinQty) : undefined,
+            volumeLitres: req.body.volumeLitres ? Number(req.body.volumeLitres) : 0,
+            weightKg: req.body.weightKg ? Number(req.body.weightKg) : 0,
             vendor: req.user._id,
             isApproved: true,
             isActive: true,
@@ -320,7 +328,7 @@ const updateAdminProduct = async (req, res) => {
         const product = await Product.findById(req.params.id);
         if (!product) return res.status(404).json({ message: 'Product not found' });
 
-        const fields = ['name', 'description', 'price', 'originalPrice', 'category', 'stock', 'images', 'colors', 'sizes', 'tags', 'salesType', 'wholesalePrice', 'wholesaleMinQty', 'isActive', 'isFeatured'];
+        const fields = ['name', 'description', 'price', 'originalPrice', 'category', 'stock', 'images', 'colors', 'sizes', 'tags', 'salesType', 'wholesalePrice', 'wholesaleMinQty', 'isActive', 'isFeatured', 'volumeLitres', 'weightKg'];
         fields.forEach(f => { if (req.body[f] !== undefined) product[f] = req.body[f]; });
 
         const updated = await Product.save(product);
@@ -474,34 +482,79 @@ const deleteReview = async (req, res) => {
 };
 
 // ─── SHIPPING ZONES ────────────────────────────────────────────────────────
+// Platform zones have vendorId null; vendor zones carry their owner
+// (vendorId + vendorName/vendorStoreName) so admin can see whose is whose.
+// Admin may create a platform zone (no vendorId) or assign one to a
+// vendor ({vendorId}); updates may reassign or clear it back to platform.
 const ShippingZone = require('../models/ShippingZone');
+const { parseShippingZoneInput, parseZoneOwner, publicZone } = require('../utils/shippingZones');
 
 const getShippingZones = async (req, res) => {
     try {
-        const zones = await ShippingZone.find({});
-        res.json(zones);
+        const filter = {};
+        if (req.query.vendorId !== undefined) {
+            filter.vendorId = req.query.vendorId === 'platform' || req.query.vendorId === ''
+                ? null : req.query.vendorId;
+        }
+        if (String(req.query.scope || '').toLowerCase() === 'platform') filter.vendorId = null;
+        if (String(req.query.scope || '').toLowerCase() === 'vendor') {
+            // Vendor-owned only: fetch all, drop platform zones.
+            const zones = await ShippingZone.find({});
+            return res.json(zones.filter((z) => z.vendorId).map(publicZone));
+        }
+        if (req.query.active !== undefined) {
+            const zones = await ShippingZone.find(filter);
+            const wantActive = String(req.query.active).toLowerCase() === 'true';
+            return res.json(zones.filter((z) => z.isActive === wantActive).map(publicZone));
+        }
+        const zones = await ShippingZone.find(filter);
+        res.json(zones.map(publicZone));
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
 const createShippingZone = async (req, res) => {
     try {
-        const zone = await ShippingZone.create(req.body);
-        res.status(201).json(zone);
-    } catch (e) { res.status(500).json({ message: e.message }); }
+        const parsed = parseShippingZoneInput(req.body);
+        if (!parsed.ok) return res.status(400).json({ message: parsed.message });
+        const owner = parseZoneOwner(req.body);
+        if (!owner.ok) return res.status(400).json({ message: owner.message });
+        const zone = await ShippingZone.create({
+            ...parsed.value,
+            vendorId: owner.present ? owner.vendorId : null,
+        });
+        res.status(201).json(publicZone(zone));
+    } catch (e) {
+        if (['22P02', '23503'].includes(e.code)) {
+            return res.status(400).json({ message: 'vendorId must be an existing vendor, or null for a platform zone' });
+        }
+        res.status(500).json({ message: e.message });
+    }
 };
 
 const updateShippingZone = async (req, res) => {
     try {
-        const zone = await ShippingZone.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        const parsed = parseShippingZoneInput(req.body, { partial: true });
+        if (!parsed.ok) return res.status(400).json({ message: parsed.message });
+        const owner = parseZoneOwner(req.body);
+        if (!owner.ok) return res.status(400).json({ message: owner.message });
+        const data = { ...parsed.value };
+        if (owner.present) data.vendorId = owner.vendorId;
+        const zone = await ShippingZone.findByIdAndUpdate(req.params.id, data, { new: true });
         if (!zone) return res.status(404).json({ message: 'Zone not found' });
-        res.json(zone);
-    } catch (e) { res.status(500).json({ message: e.message }); }
+        res.json(publicZone(zone));
+    } catch (e) {
+        if (['22P02', '23503'].includes(e.code)) {
+            return res.status(400).json({ message: 'vendorId must be an existing vendor, or null for a platform zone' });
+        }
+        res.status(500).json({ message: e.message });
+    }
 };
 
 const deleteShippingZone = async (req, res) => {
     try {
-        await ShippingZone.findByIdAndDelete(req.params.id);
-        res.json({ message: 'Zone deleted' });
+        const deleted = await ShippingZone.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ message: 'Zone not found' });
+        res.json({ message: 'Zone deleted', id: req.params.id });
     } catch (e) { res.status(500).json({ message: e.message }); }
 };
 

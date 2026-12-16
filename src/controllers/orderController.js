@@ -2,6 +2,7 @@ const Order = require('../models/Order');
 const Product = require('../models/Product');
 const Payout = require('../models/Payout');
 const Setting = require('../models/Setting');
+const ShippingZone = require('../models/ShippingZone');
 const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliation');
 const sendSMS = require('../utils/sms');
 const generateInvoice = require('../utils/pdf');
@@ -15,6 +16,9 @@ const {
     buildManualContact, sellerContactsFromOrder,
 } = require('../utils/guestCheckout');
 const { parseBuyerAgreement } = require('../utils/agreements');
+const {
+    parseShippingZoneSelections, resolveShippingZones, zoneSnapshot,
+} = require('../utils/shippingZones');
 
 // No SMS/email is available yet: every buyer-facing order response carries
 // seller contact + manual instructions instead. Settings lookup is
@@ -154,12 +158,17 @@ const addOrderItems = async (req, res) => {
                     baseFee: product.vendorDeliveryFee ?? product.vendor?.deliveryFee ?? null,
                     feePerKm: product.vendorDeliveryFeePerKm ?? product.vendor?.deliveryFeePerKm ?? null,
                     feePerLitre: product.vendorDeliveryFeePerLitre ?? product.vendor?.deliveryFeePerLitre ?? null,
+                    feePerKg: product.vendorDeliveryFeePerKg ?? product.vendor?.deliveryFeePerKg ?? null,
                     volumeLitres: 0,
+                    weightKg: 0,
                     quantity: 0,
                 });
             }
             const vendorEntry = vendorDelivery.get(String(vendorId));
             vendorEntry.volumeLitres += Math.max(0, Number(product.volumeLitres) || 0) * quantity;
+            // Weight: product weightKg when set, else volume litres approx kg.
+            vendorEntry.weightKg += (Math.max(0, Number(product.weightKg) || 0)
+                || Math.max(0, Number(product.volumeLitres) || 0)) * quantity;
             vendorEntry.quantity += quantity;
             enrichedItems.push({
                 product: product._id,
@@ -194,19 +203,70 @@ const addOrderItems = async (req, res) => {
         // delivery distance (and total product volume when products carry
         // none). Admin fallback rates apply per vendor who set none.
         // No "free delivery" concept.
-        const [flatRateSetting, perKmSetting, perLitreSetting] = await Promise.all([
+        // Shipping zones (Dukani-like): when active platform/vendor zones
+        // exist for a vendor in the cart, the buyer must select one per
+        // vendor ({shippingZoneSelections:[{vendorId,zoneId}]}, or a
+        // single shippingZoneId — a platform zone then applies to every
+        // vendor). The zone fee replaces that vendor's base fee; per-km
+        // (beyond Nairobi CBD) and per-litre/per-kg still apply. A
+        // vendor with no applicable zone keeps the legacy manual flow.
+        const zoneInput = parseShippingZoneSelections(req.body);
+        if (!zoneInput.ok) {
+            return res.status(400).json({ message: zoneInput.message, code: 'SHIPPING_ZONE_INVALID' });
+        }
+        const cartVendors = [...vendorDelivery.values()];
+        const applicableZones = await ShippingZone.findForVendors(
+            cartVendors.map((v) => v.vendorId));
+        // Also load any selected zone rows so an inactive or
+        // wrong-vendor selection gets a precise 400, not a silent pass.
+        const selectedIds = [...new Set([
+            ...zoneInput.selections.values(),
+            ...(zoneInput.singleZoneId ? [zoneInput.singleZoneId] : []),
+        ])];
+        const knownIds = new Set(applicableZones.map((z) => String(z.id || z._id)));
+        const extraZones = selectedIds.some((id) => !knownIds.has(id))
+            ? await ShippingZone.findByIds(selectedIds) : [];
+        const zoneResolution = resolveShippingZones({
+            vendors: cartVendors,
+            zones: [...applicableZones, ...extraZones],
+            selections: zoneInput.selections,
+            singleZoneId: zoneInput.singleZoneId,
+        });
+        if (!zoneResolution.ok) {
+            return res.status(400).json({
+                message: zoneResolution.message,
+                code: zoneResolution.code || 'SHIPPING_ZONE_INVALID',
+                ...(zoneResolution.vendorId ? { vendorId: zoneResolution.vendorId } : {}),
+                ...(zoneResolution.shippingZones
+                    ? { shippingZones: zoneResolution.shippingZones } : {}),
+            });
+        }
+        for (const entry of cartVendors) {
+            entry.shippingZone = zoneResolution.byVendor.get(String(entry.vendorId)) || null;
+        }
+        const orderZoneSnapshot = zoneSnapshot(
+            cartVendors.map((v) => v.shippingZone).filter(Boolean));
+
+        const [flatRateSetting, perKmSetting, perLitreSetting, perKgSetting] = await Promise.all([
             Setting.findOne({ key: 'flat_rate_shipping_fee' }).catch(() => null),
             Setting.findOne({ key: 'delivery_fee_per_km' }).catch(() => null),
             Setting.findOne({ key: 'delivery_fee_per_litre' }).catch(() => null),
+            Setting.findOne({ key: 'delivery_fee_per_kg' }).catch(() => null),
         ]);
         const deliveryQuote = computeDeliveryQuote({
-            vendors: [...vendorDelivery.values()],
-            distanceKm: deliveryInput.distanceKm,
+            vendors: cartVendors,
+            // Kilometres beyond Nairobi CBD; the KSh 200 CBD base/minimum
+            // (first 5 kg) is applied order-level inside the quote.
+            distanceBeyondCbdKm: deliveryInput.distanceBeyondCbdKm,
             manualVolumeLitres: deliveryInput.manualVolumeLitres,
+            manualWeightKg: deliveryInput.manualWeightKg,
+            adjustmentKsh: deliveryInput.adjustmentKsh,
+            adjustmentNote: deliveryInput.adjustmentNote,
             fallback: {
                 baseFee: flatRateSetting ? Number(flatRateSetting.value) : 0,
                 feePerKm: perKmSetting ? Number(perKmSetting.value) : 0,
                 feePerLitre: perLitreSetting ? Number(perLitreSetting.value) : 0,
+                feePerKg: perKgSetting && Number(perKgSetting.value) > 0 ? Number(perKgSetting.value) : null,
             },
         });
         if (deliveryQuote.total > MAX_DELIVERY_FEE) {
@@ -245,8 +305,17 @@ const addOrderItems = async (req, res) => {
             amountPaid: 0,
             deliveryFeePaid: false,
             deliveryDistanceKm: deliveryQuote.distanceKm,
+            deliveryDistanceBeyondCbdKm: deliveryQuote.distanceBeyondCbdKm,
             deliveryVolumeLitres: deliveryQuote.volumeLitres,
+            deliveryWeightKg: deliveryQuote.weightKg,
+            deliveryAdjustmentKsh: deliveryQuote.adjustmentKsh,
+            deliveryAdjustmentNote: deliveryQuote.adjustmentNote,
+            deliveryMinimumFee: deliveryQuote.minimumFee,
+            deliveryMinimumAdjustment: deliveryQuote.minimumAdjustment,
             deliveryBreakdown: deliveryQuote.breakdown,
+            shippingZoneId: orderZoneSnapshot.shippingZoneId,
+            shippingZoneName: orderZoneSnapshot.shippingZoneName,
+            shippingZoneAreas: orderZoneSnapshot.shippingZoneAreas,
             balanceDue: totalPrice,
             paymentStatus: 'PENDING',
             totalPrice,
@@ -346,8 +415,21 @@ const getOrderDocument = (kind) => async (req, res) => {
                 balanceDue: money.balanceDue,
                 deliveryFeePaid: money.deliveryFeePaid,
                 deliveryDistanceKm: view.deliveryDistanceKm || 0,
+                deliveryDistanceBeyondCbdKm: view.deliveryDistanceBeyondCbdKm
+                    ?? view.deliveryDistanceKm ?? 0,
                 deliveryVolumeLitres: view.deliveryVolumeLitres || 0,
+                deliveryWeightKg: view.deliveryWeightKg || 0,
+                deliveryAdjustmentKsh: view.deliveryAdjustmentKsh || 0,
+                deliveryAdjustmentNote: view.deliveryAdjustmentNote || null,
+                deliveryMinimumFee: view.deliveryMinimumFee ?? 200,
+                deliveryMinimumAdjustment: view.deliveryMinimumAdjustment || 0,
                 deliveryBreakdown: view.deliveryBreakdown || [],
+                shippingZoneId: view.shippingZoneId || null,
+                shippingZoneName: view.shippingZoneName || null,
+                shippingZoneAreas: view.shippingZoneAreas || null,
+                shippingZoneRegions: view.shippingZoneRegions || view.shippingZoneAreas || null,
+                shippingZone: view.shippingZone || null,
+                shippingZoneSelections: view.shippingZoneSelections || [],
                 paymentMethod: view.paymentMethod || 'M-Pesa',
                 isPaid: Boolean(view.isPaid),
                 paidAt: view.paidAt || null,

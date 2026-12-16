@@ -205,8 +205,8 @@ const seedOrder = (over = {}) => {
     body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 2, price: 1 }], shippingPrice: 100, totalPrice: 1, itemsPrice: 2, shippingAddress: { town: 'Nairobi' } },
   });
   assert.strictEqual(r.code, 201);
-  assert.strictEqual(r.body.totalPrice, 1100, 'tampered total ignored: 2x500 + vendor delivery fee 100 (client shippingPrice ignored)');
-  assert.strictEqual(r.body.deliveryFee, 100); assert.strictEqual(r.body.shippingPrice, 100);
+  assert.strictEqual(r.body.totalPrice, 1200, 'tampered total ignored: 2x500 + KSh 200 Nairobi CBD minimum delivery fee (vendor base 100 topped up; client shippingPrice ignored)');
+  assert.strictEqual(r.body.deliveryFee, 200); assert.strictEqual(r.body.shippingPrice, 200);
   assert.strictEqual(r.body.orderItems[0].price, 500);
   r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 99 }] } });
   assert.strictEqual(r.code, 400, 'over-stock rejected');
@@ -217,7 +217,7 @@ const seedOrder = (over = {}) => {
   assert.strictEqual(r.code, 400, 'pending product cannot be bought');
   state.settings.set('coupon_SAVE10', JSON.stringify({ code: 'SAVE10', discountType: 'percentage', discountValue: 10, isActive: true }));
   r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 2 }], couponCode: 'save10' } });
-  assert.strictEqual(r.code, 201); assert.strictEqual(r.body.totalPrice, 1000, 'server-validated coupon: 900 items + 100 vendor delivery fee');
+  assert.strictEqual(r.code, 201); assert.strictEqual(r.body.totalPrice, 1100, 'server-validated coupon: 900 items + 200 CBD minimum delivery fee');
   r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 1 }], couponCode: 'NOPE' } });
   assert.strictEqual(r.code, 400, 'unknown coupon rejected');
   console.log('PASS checkout: DB pricing, stock/pending/qty guards, coupon server-side');

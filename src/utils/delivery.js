@@ -1,10 +1,11 @@
 // Delivery-fee + Cash-on-Delivery money logic.
 //
 // There is no "free delivery" concept: each vendor may set their own
-// delivery fee (users.delivery_fee). An order's delivery fee is computed
-// server-side as the sum over the DISTINCT vendors in the cart of
-// (vendor fee if set, else the flat_rate_shipping_fee setting, else 0).
-// The client-sent shippingPrice is never trusted for the fee.
+// delivery fee (users.delivery_fee) or shipping zones, and every order
+// carries at least the Nairobi CBD base/minimum delivery fee of
+// KSh 200 (orders under 5 kg; distance beyond the CBD and excess
+// weight/volume are added on top). The minimum is per ORDER, not per
+// vendor. The client-sent shippingPrice is never trusted for the fee.
 //
 // Cash on Delivery ('Cash on Delivery'): the buyer pays ONLY the delivery
 // fee upfront via M-Pesa STK (payments.purpose='delivery'); the balance is
@@ -15,6 +16,12 @@ const round2 = (n) => Math.round(Number(n) * 100) / 100;
 const MAX_DELIVERY_FEE = 100000;
 const MAX_DISTANCE_KM = 2000;
 const MAX_VOLUME_LITRES = 100000;
+const MAX_WEIGHT_KG = 100000;
+// Nairobi CBD base/minimum delivery fee (KSh), per order, covering the
+// first 5 kg. Beyond-CBD kilometres and excess weight are added.
+const CBD_BASE_FEE = 200;
+const MIN_DELIVERY_FEE = CBD_BASE_FEE;
+const CBD_INCLUDED_WEIGHT_KG = 5;
 
 // Validate a vendor-supplied delivery fee. null/'' clears the fee (fall
 // back to the flat-rate setting). Returns { ok, value }.
@@ -64,18 +71,56 @@ const computeDeliveryFee = (vendorFees, flatRate) => {
 // client-sent fee/shippingPrice is never trusted.
 const parseDeliveryInput = (body = {}) => {
     const d = body.delivery && typeof body.delivery === 'object' ? body.delivery : {};
-    const rawDistance = body.deliveryDistanceKm ?? body.distanceKm ?? d.distanceKm ?? d.deliveryDistanceKm;
+    // Distance is kilometres BEYOND the Nairobi CBD (the CBD itself is
+    // covered by the KSh 200 base/minimum fee). The legacy
+    // deliveryDistanceKm field means the same thing for compatibility;
+    // an explicit beyond-CBD field wins when both are sent.
+    const rawDistance = body.deliveryDistanceBeyondCbdKm ?? body.distanceBeyondCbdKm
+        ?? body.beyondCbdKm ?? d.distanceBeyondCbdKm ?? d.deliveryDistanceBeyondCbdKm
+        ?? d.beyondCbdKm
+        ?? body.deliveryDistanceKm ?? body.distanceKm ?? d.distanceKm ?? d.deliveryDistanceKm;
     const rawVolume = body.deliveryVolumeLitres ?? body.volumeLitres ?? body.productVolumeLitres
         ?? d.volumeLitres ?? d.deliveryVolumeLitres;
-    const distanceKm = rawDistance === undefined || rawDistance === null || rawDistance === '' ? 0 : Number(rawDistance);
-    const manualVolumeLitres = rawVolume === undefined || rawVolume === null || rawVolume === '' ? 0 : Number(rawVolume);
+    const rawWeight = body.deliveryWeightKg ?? body.weightKg ?? body.productWeightKg
+        ?? d.weightKg ?? d.deliveryWeightKg;
+    // Manual adjustment space: an extra amount (>= 0) agreed for this
+    // delivery (e.g. beyond-CBD handling), with an optional note. It is
+    // added server-side and stored on the order/invoice; it can never
+    // reduce the fee below the CBD minimum.
+    const rawAdjustment = body.deliveryAdjustmentKsh ?? body.deliveryAdjustment
+        ?? body.adjustmentKsh ?? body.extraDeliveryFee
+        ?? d.adjustmentKsh ?? d.deliveryAdjustmentKsh ?? d.deliveryAdjustment;
+    const rawNote = body.deliveryAdjustmentNote ?? body.adjustmentNote
+        ?? d.adjustmentNote ?? d.deliveryAdjustmentNote;
+    const num = (raw) => (raw === undefined || raw === null || raw === '' ? 0
+        : (typeof raw === 'boolean' || typeof raw === 'object' ? NaN : Number(raw)));
+    const distanceKm = num(rawDistance);
+    const manualVolumeLitres = num(rawVolume);
+    const manualWeightKg = num(rawWeight);
+    const adjustmentKsh = num(rawAdjustment);
     if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > MAX_DISTANCE_KM) {
-        return { ok: false, message: `Delivery distance must be between 0 and ${MAX_DISTANCE_KM} km` };
+        return { ok: false, message: `Delivery distance beyond Nairobi CBD must be between 0 and ${MAX_DISTANCE_KM} km` };
     }
     if (!Number.isFinite(manualVolumeLitres) || manualVolumeLitres < 0 || manualVolumeLitres > MAX_VOLUME_LITRES) {
         return { ok: false, message: `Product volume must be between 0 and ${MAX_VOLUME_LITRES} litres` };
     }
-    return { ok: true, distanceKm: round2(distanceKm), manualVolumeLitres: round2(manualVolumeLitres) };
+    if (!Number.isFinite(manualWeightKg) || manualWeightKg < 0 || manualWeightKg > MAX_WEIGHT_KG) {
+        return { ok: false, message: `Product weight must be between 0 and ${MAX_WEIGHT_KG} kg` };
+    }
+    if (!Number.isFinite(adjustmentKsh) || adjustmentKsh < 0 || adjustmentKsh > MAX_DELIVERY_FEE) {
+        return { ok: false, message: `Delivery adjustment must be between 0 and ${MAX_DELIVERY_FEE}` };
+    }
+    const adjustmentNote = rawNote === undefined || rawNote === null ? null
+        : String(rawNote).trim().slice(0, 500) || null;
+    return {
+        ok: true,
+        distanceKm: round2(distanceKm),
+        distanceBeyondCbdKm: round2(distanceKm),
+        manualVolumeLitres: round2(manualVolumeLitres),
+        manualWeightKg: round2(manualWeightKg),
+        adjustmentKsh: round2(adjustmentKsh),
+        adjustmentNote,
+    };
 };
 
 const rateOr = (value, fallback) => {
@@ -88,46 +133,147 @@ const rateOr = (value, fallback) => {
 };
 
 // vendors: [{ vendorId, storeName, baseFee, feePerKm, feePerLitre,
-//             volumeLitres (from products), quantity }]
-// fallback: { baseFee, feePerKm, feePerLitre } admin rates for vendors
-// who have not manually filled their own.
-const computeDeliveryQuote = ({ vendors = [], distanceKm = 0, manualVolumeLitres = 0, fallback = {} } = {}) => {
-    const distance = Math.max(0, Number(distanceKm) || 0);
+//             feePerKg?, volumeLitres (from products), weightKg?,
+//             quantity, shippingZone? (its fee replaces baseFee) }]
+// fallback: { baseFee, feePerKm, feePerLitre, feePerKg } admin rates for
+// vendors who have not manually filled their own.
+//
+// Nairobi CBD rule: the order delivery total is at least
+// MIN_DELIVERY_FEE (KSh 200, per order not per vendor), covering the
+// first CBD_INCLUDED_WEIGHT_KG (5 kg). distanceKm means kilometres
+// BEYOND the CBD, charged at each vendor's per-km rate. Weight comes
+// from product weightKg (else volume litres approx kg, else the
+// hand-filled manual weight/volume); excess weight over 5 kg is
+// charged per kg — at feePerKg when set, else the per-litre rate as a
+// proxy on the excess not already charged as volume. A manual
+// adjustmentKsh (>= 0) is added on top. Any shortfall to the minimum,
+// and the adjustment, are allocated to the first vendor's breakdown
+// entry (minimumAdjustment / adjustmentFee) so the breakdown always
+// sums to the charged total.
+const computeDeliveryQuote = ({
+    vendors = [], distanceKm = 0, distanceBeyondCbdKm,
+    manualVolumeLitres = 0, manualWeightKg = 0,
+    adjustmentKsh = 0, adjustmentNote = null,
+    minimumFee = MIN_DELIVERY_FEE, fallback = {},
+} = {}) => {
+    const distance = Math.max(0, Number(distanceBeyondCbdKm ?? distanceKm) || 0);
     const productVolume = vendors.reduce((sum, v) => sum + Math.max(0, Number(v.volumeLitres) || 0), 0);
     const manualVolume = Math.max(0, Number(manualVolumeLitres) || 0);
+    // A vendor's product weight: explicit weightKg, else its product
+    // volume in litres approx kg.
+    const ownWeight = (v) => Math.max(0, Number(v.weightKg) || 0)
+        || Math.max(0, Number(v.volumeLitres) || 0);
+    const explicitWeight = vendors.reduce((sum, v) => sum + Math.max(0, Number(v.weightKg) || 0), 0);
+    const productWeight = vendors.reduce((sum, v) => sum + ownWeight(v), 0);
+    const manualWeight = Math.max(0, Number(manualWeightKg) || 0);
+    // Total weight: product weights win; else hand-filled weight; else
+    // volume litres approx kg (product volume, else hand-filled volume).
+    const totalWeight = productWeight > 0 ? productWeight
+        : (manualWeight > 0 ? manualWeight
+            : (productVolume > 0 ? productVolume : manualVolume));
+    const excessWeight = Math.max(0, totalWeight - CBD_INCLUDED_WEIGHT_KG);
     const totalQuantity = vendors.reduce((sum, v) => sum + Math.max(0, Number(v.quantity) || 0), 0);
+    const share = (v, productTotal, manualTotal, own) => {
+        // Product totals win; a hand-filled total is only used when no
+        // product carries the measure, split across vendors by quantity.
+        if (productTotal > 0) return Math.max(0, Number(own) || 0);
+        if (!manualTotal) return 0;
+        return totalQuantity > 0
+            ? manualTotal * Math.max(0, Number(v.quantity) || 0) / totalQuantity
+            : manualTotal / Math.max(1, vendors.length);
+    };
     const breakdown = vendors.map((v) => {
-        // Product volumes win; a hand-filled total is only used when no
-        // product carries a volume, split across vendors by quantity.
-        const volumeLitres = productVolume > 0
-            ? Math.max(0, Number(v.volumeLitres) || 0)
-            : (totalQuantity > 0
-                ? manualVolume * Math.max(0, Number(v.quantity) || 0) / totalQuantity
-                : manualVolume / Math.max(1, vendors.length));
-        const baseFee = rateOr(v.baseFee, fallback.baseFee);
+        const volumeLitres = share(v, productVolume, manualVolume, v.volumeLitres);
+        // Vendor weight: own product weight, else its volume approx kg,
+        // else a quantity share of the hand-filled weight/volume.
+        const weightKg = productWeight > 0
+            ? ownWeight(v)
+            : (manualWeight > 0
+                ? share(v, 0, manualWeight, 0)
+                : volumeLitres);
+        // This vendor's share of the order-level excess over 5 kg.
+        const excessWeightKg = totalWeight > 0
+            ? excessWeight * weightKg / totalWeight : 0;
+        const zone = v.shippingZone || null;
+        const zoneFee = zone
+            ? round2(Math.max(0, Number(zone.baseRate ?? zone.rate ?? zone.fee) || 0))
+            : null;
+        const vendorBaseFee = rateOr(v.baseFee, fallback.baseFee);
+        const baseFee = zone ? zoneFee : vendorBaseFee;
         const feePerKm = rateOr(v.feePerKm, fallback.feePerKm);
         const feePerLitre = rateOr(v.feePerLitre, fallback.feePerLitre);
+        const explicitFeePerKg = (v.feePerKg === null || v.feePerKg === undefined || v.feePerKg === '')
+            && (fallback.feePerKg === null || fallback.feePerKg === undefined || fallback.feePerKg === '')
+            ? null : rateOr(v.feePerKg, fallback.feePerKg);
+        const feePerKg = explicitFeePerKg === null ? feePerLitre : explicitFeePerKg;
         const distanceFee = round2(feePerKm * distance);
         const volumeFee = round2(feePerLitre * volumeLitres);
+        // Excess-weight fee: explicit per-kg rate charges the whole
+        // excess share; the per-litre proxy only charges excess not
+        // already charged as volume (no double-counting litres as kg).
+        const chargeableExcessKg = explicitFeePerKg === null
+            ? Math.max(0, excessWeightKg - volumeLitres)
+            : excessWeightKg;
+        const weightFee = round2(feePerKg * chargeableExcessKg);
         return {
             vendorId: v.vendorId || null,
             storeName: v.storeName || null,
+            zoneId: zone ? (zone.id || zone._id || null) : null,
+            shippingZoneId: zone ? (zone.id || zone._id || null) : null,
+            zoneName: zone ? (zone.name || null) : null,
+            zoneAreas: zone ? (zone.areas ?? zone.regions ?? null) : null,
+            zoneRegions: zone ? (zone.areas ?? zone.regions ?? null) : null,
+            zoneFee,
+            vendorBaseFee: round2(vendorBaseFee),
             baseFee: round2(baseFee),
             feePerKm: round2(feePerKm),
             feePerLitre: round2(feePerLitre),
+            feePerKg: round2(feePerKg),
             distanceKm: round2(distance),
+            distanceBeyondCbdKm: round2(distance),
             volumeLitres: round2(volumeLitres),
+            weightKg: round2(weightKg),
+            excessWeightKg: round2(excessWeightKg),
             distanceFee,
             volumeFee,
-            fee: round2(baseFee + distanceFee + volumeFee),
+            weightFee,
+            adjustmentFee: 0,
+            minimumAdjustment: 0,
+            fee: round2(baseFee + distanceFee + volumeFee + weightFee),
         };
     });
+    const adjustment = round2(Math.max(0, Number(adjustmentKsh) || 0));
+    const subtotal = round2(breakdown.reduce((sum, b) => sum + b.fee, 0) + adjustment);
+    const minimum = vendors.length
+        ? Math.max(0, Number(minimumFee) || 0) : 0;
+    const minimumAdjustment = round2(Math.max(0, minimum - subtotal));
+    if (breakdown.length && (adjustment > 0 || minimumAdjustment > 0)) {
+        breakdown[0].adjustmentFee = adjustment;
+        breakdown[0].minimumAdjustment = minimumAdjustment;
+        breakdown[0].fee = round2(breakdown[0].fee + adjustment + minimumAdjustment);
+    }
     return {
-        total: round2(breakdown.reduce((sum, b) => sum + b.fee, 0)),
+        total: round2(subtotal + minimumAdjustment),
+        subtotalBeforeMinimum: subtotal,
+        minimumFee: round2(minimum),
+        cbdBaseFee: CBD_BASE_FEE,
+        minimumAdjustment,
+        adjustmentKsh: adjustment,
+        adjustmentNote: adjustmentNote || null,
         distanceKm: round2(distance),
+        distanceBeyondCbdKm: round2(distance),
         volumeLitres: round2(productVolume > 0 ? productVolume : manualVolume),
         productVolumeLitres: round2(productVolume),
         manualVolumeLitres: round2(manualVolume),
+        weightKg: round2(totalWeight),
+        weightSource: explicitWeight > 0 ? 'product-weight'
+            : (productWeight > 0 ? 'volume-approx-kg'
+                : (manualWeight > 0 ? 'manual-weight'
+                    : (manualVolume > 0 ? 'manual-volume-approx-kg' : 'none'))),
+        productWeightKg: round2(productWeight),
+        manualWeightKg: round2(manualWeight),
+        includedWeightKg: CBD_INCLUDED_WEIGHT_KG,
+        excessWeightKg: round2(excessWeight),
         breakdown,
     };
 };
@@ -205,9 +351,13 @@ const DELIVERY_SCHEMA_SQL = [
     'ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee_per_km NUMERIC(12,2)',
     'ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee_per_litre NUMERIC(12,2)',
     'ALTER TABLE products ADD COLUMN IF NOT EXISTS volume_litres NUMERIC(12,3) DEFAULT 0',
+    'ALTER TABLE products ADD COLUMN IF NOT EXISTS weight_kg NUMERIC(12,3) DEFAULT 0',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(12,2) DEFAULT 0',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_volume_litres NUMERIC(12,3) DEFAULT 0',
-    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_breakdown JSONB DEFAULT '[]'", 
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_breakdown JSONB DEFAULT '[]'",
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_weight_kg NUMERIC(12,3) DEFAULT 0',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_adjustment_ksh NUMERIC(12,2) DEFAULT 0',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_adjustment_note TEXT',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_price NUMERIC(12,2)',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_price NUMERIC(12,2) DEFAULT 0',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS tax_price NUMERIC(12,2) DEFAULT 0',
@@ -239,6 +389,10 @@ module.exports = {
     computeDeliveryQuote,
     MAX_DISTANCE_KM,
     MAX_VOLUME_LITRES,
+    MAX_WEIGHT_KG,
+    CBD_BASE_FEE,
+    MIN_DELIVERY_FEE,
+    CBD_INCLUDED_WEIGHT_KG,
     isCashOnDelivery,
     computeDeliveryFee,
     orderDeliveryFee,

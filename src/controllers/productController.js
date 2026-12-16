@@ -72,7 +72,7 @@ const getProductById = async (req, res) => {
 const createProduct = async (req, res) => {
     try {
         if (req.user.role === 'vendor' && req.user.vendorAgreementVersion !== VENDOR_AGREEMENT_VERSION) return res.status(403).json({ message: 'Tick all 6 vendor agreement confirmations before uploading products.', code: 'VENDOR_AGREEMENT_REQUIRED', agreementVersion: VENDOR_AGREEMENT_VERSION, ticks: VENDOR_TICKS });
-        const { name, price, description, category, stock, originalPrice, sizes, colors, tags, salesType, wholesalePrice, wholesaleMinQty, volumeLitres } = req.body;
+        const { name, price, description, category, stock, originalPrice, sizes, colors, tags, salesType, wholesalePrice, wholesaleMinQty, volumeLitres, weightKg } = req.body;
         if (!name || !String(name).trim() || !description || !String(description).trim() || !category) {
             return res.status(400).json({ message: 'Name, description and category are required' });
         }
@@ -84,6 +84,9 @@ const createProduct = async (req, res) => {
         }
         if (volumeLitres !== undefined && volumeLitres !== '' && (!Number.isFinite(Number(volumeLitres)) || Number(volumeLitres) < 0 || Number(volumeLitres) > 100000)) {
             return res.status(400).json({ message: 'Product volume must be between 0 and 100000 litres' });
+        }
+        if (weightKg !== undefined && weightKg !== '' && (!Number.isFinite(Number(weightKg)) || Number(weightKg) < 0 || Number(weightKg) > 100000)) {
+            return res.status(400).json({ message: 'Product weight must be between 0 and 100000 kg' });
         }
         let images = [];
         if (req.files) images = req.files.map(f => f.path);
@@ -100,6 +103,7 @@ const createProduct = async (req, res) => {
             wholesalePrice,
             wholesaleMinQty: wholesaleMinQty || 5,
             volumeLitres: volumeLitres === undefined || volumeLitres === '' ? 0 : Number(volumeLitres),
+            weightKg: weightKg === undefined || weightKg === '' ? 0 : Number(weightKg),
             vendor: req.user._id,
             isApproved: false, // Requires admin approval
             isActive: false, // Hidden everywhere public until approved
@@ -113,7 +117,7 @@ const createProduct = async (req, res) => {
 // @route   PUT /api/products/:id
 const updateProduct = async (req, res) => {
     try {
-        const { name, price, description, category, stock, originalPrice, isActive, sizes, colors, tags, salesType, wholesalePrice, wholesaleMinQty, volumeLitres } = req.body;
+        const { name, price, description, category, stock, originalPrice, isActive, sizes, colors, tags, salesType, wholesalePrice, wholesaleMinQty, volumeLitres, weightKg } = req.body;
         const product = await Product.findById(req.params.id);
         if (!product) return res.status(404).json({ message: 'Product not found' });
 
@@ -145,6 +149,12 @@ const updateProduct = async (req, res) => {
                 return res.status(400).json({ message: 'Product volume must be between 0 and 100000 litres' });
             }
             product.volumeLitres = Number(volumeLitres);
+        }
+        if (weightKg !== undefined && weightKg !== '') {
+            if (!Number.isFinite(Number(weightKg)) || Number(weightKg) < 0 || Number(weightKg) > 100000) {
+                return res.status(400).json({ message: 'Product weight must be between 0 and 100000 kg' });
+            }
+            product.weightKg = Number(weightKg);
         }
 
         // If new images uploaded, append (or replace)

@@ -3,6 +3,7 @@
 // blocks checkout and is stored as null (never a fake/placeholder address).
 const crypto = require('crypto');
 const { normalizePhone } = require('./vendorOtp');
+const { orderShippingZone, selectionsFromBreakdown } = require('./shippingZones');
 
 const clean = (v, max = 300) => {
     if (v === undefined || v === null) return null;
@@ -129,8 +130,38 @@ const publicOrder = (order) => {
     if (!order) return order;
     const { guestTokenHash, ...rest } = order;
     const guest = isGuestOrder(order);
+    const shippingZone = orderShippingZone(order);
     return {
         ...rest,
+        // Shipping-zone snapshot + per-vendor selections as charged.
+        shippingZoneId: shippingZone ? shippingZone.id : null,
+        shippingZoneName: shippingZone ? shippingZone.name : null,
+        shippingZoneAreas: shippingZone ? shippingZone.areas : null,
+        shippingZoneRegions: shippingZone ? shippingZone.areas : null,
+        shippingZone,
+        shippingZoneSelections: Array.isArray(order.shippingZoneSelections)
+            && order.shippingZoneSelections.length
+            ? order.shippingZoneSelections
+            : selectionsFromBreakdown(order.deliveryBreakdown),
+        deliveryDistanceBeyondCbdKm: order.deliveryDistanceBeyondCbdKm
+            ?? order.deliveryDistanceKm ?? 0,
+        deliveryWeightKg: Math.round((order.deliveryWeightKg
+            ?? (Array.isArray(order.deliveryBreakdown)
+                ? order.deliveryBreakdown.reduce(
+                    (sum, b) => sum + (Number(b?.weightKg) || 0), 0)
+                : 0)) * 100) / 100,
+        deliveryAdjustmentKsh: order.deliveryAdjustmentKsh
+            ?? (Array.isArray(order.deliveryBreakdown)
+                ? order.deliveryBreakdown.reduce(
+                    (sum, b) => sum + (Number(b?.adjustmentFee) || 0), 0)
+                : 0),
+        deliveryAdjustmentNote: order.deliveryAdjustmentNote || null,
+        deliveryMinimumFee: order.deliveryMinimumFee ?? 200,
+        deliveryMinimumAdjustment: order.deliveryMinimumAdjustment
+            ?? (Array.isArray(order.deliveryBreakdown)
+                ? order.deliveryBreakdown.reduce(
+                    (sum, b) => sum + (Number(b?.minimumAdjustment) || 0), 0)
+                : 0),
         isGuest: guest,
         guest: guest ? { name: buyerName(order), phone: buyerPhone(order), email: buyerEmail(order) } : null,
         guestName: guest ? buyerName(order) : null,

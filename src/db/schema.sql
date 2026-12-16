@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS products (
     wholesale_price NUMERIC(12,2),
     wholesale_min_qty INTEGER DEFAULT 5,
     volume_litres NUMERIC(12,3) DEFAULT 0,
+    weight_kg NUMERIC(12,3) DEFAULT 0,
     is_active BOOLEAN DEFAULT true,
     is_approved BOOLEAN DEFAULT false,
     is_featured BOOLEAN DEFAULT false,
@@ -92,9 +93,17 @@ CREATE TABLE IF NOT EXISTS orders (
     amount_paid NUMERIC(12,2) DEFAULT 0,
     delivery_fee_paid BOOLEAN DEFAULT false,
     delivery_paid_at TIMESTAMPTZ,
+    -- km beyond Nairobi CBD (KSh 200 CBD base/minimum covers CBD + first 5 kg)
     delivery_distance_km NUMERIC(12,2) DEFAULT 0,
     delivery_volume_litres NUMERIC(12,3) DEFAULT 0,
+    delivery_weight_kg NUMERIC(12,3) DEFAULT 0,
+    delivery_adjustment_ksh NUMERIC(12,2) DEFAULT 0,
+    delivery_adjustment_note TEXT,
     delivery_breakdown JSONB DEFAULT '[]',
+    -- Shipping-zone snapshot (name/areas survive zone deletion)
+    shipping_zone_id UUID,
+    shipping_zone_name VARCHAR(255),
+    shipping_zone_areas TEXT,
     is_paid BOOLEAN DEFAULT false,
     paid_at TIMESTAMPTZ,
     status VARCHAR(30) DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded', 'Cancelled')),
@@ -208,9 +217,11 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- SHIPPING ZONES
+-- SHIPPING ZONES (vendor_id NULL = platform/admin zone for every vendor;
+-- otherwise the owning vendor's zone only)
 CREATE TABLE IF NOT EXISTS shipping_zones (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vendor_id UUID REFERENCES users(id) ON DELETE CASCADE,
     name VARCHAR(255) NOT NULL,
     areas TEXT NOT NULL,
     base_rate NUMERIC(10,2) NOT NULL DEFAULT 0,
@@ -323,3 +334,32 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS vendor_agreement_version VARCHAR(32);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS vendor_agreement_accepted_at TIMESTAMPTZ;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_agreement_version VARCHAR(32);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_agreement_accepted_at TIMESTAMPTZ;
+
+-- Shipping zones + Nairobi CBD minimum upgrade for existing databases
+-- (idempotent; the server also applies these lazily via
+-- ensureShippingZoneSchema / ensureDeliverySchema on first use).
+ALTER TABLE shipping_zones ADD COLUMN IF NOT EXISTS vendor_id UUID REFERENCES users(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_shipping_zones_vendor ON shipping_zones(vendor_id);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_zone_id UUID REFERENCES shipping_zones(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_zone_name VARCHAR(255);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_zone_areas TEXT;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'orders_shipping_zone_id_fk') THEN
+        ALTER TABLE orders ADD CONSTRAINT orders_shipping_zone_id_fk
+            FOREIGN KEY (shipping_zone_id) REFERENCES shipping_zones(id) ON DELETE SET NULL;
+    END IF;
+END $$;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS weight_kg NUMERIC(12,3) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_weight_kg NUMERIC(12,3) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_adjustment_ksh NUMERIC(12,2) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_adjustment_note TEXT;
+-- Default platform zone: Nairobi CBD, KSh 200 base (first 5 kg).
+-- Seeded only by this migration, never resurrected at runtime: an
+-- admin may deactivate or delete it. Note that while an active
+-- platform zone exists, checkout requires a zone selection per vendor.
+INSERT INTO shipping_zones (vendor_id, name, areas, base_rate, is_active)
+SELECT NULL, 'Nairobi CBD', 'Nairobi CBD', 200, true
+WHERE NOT EXISTS (
+    SELECT 1 FROM shipping_zones
+    WHERE vendor_id IS NULL AND LOWER(name) = 'nairobi cbd'
+);

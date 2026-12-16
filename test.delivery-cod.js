@@ -270,7 +270,8 @@ const loadModel = (rel) => {
         // v1 fallback: 150 + 30x5 + 9x30L share = 570; v2: 0 + 10x5 + 2x10L = 70.
         assert.strictEqual(manual.total, 640, 'admin fallback rates + manual volume split by quantity');
         assert.deepStrictEqual(parseDeliveryInput({ deliveryDistanceKm: '12.5', deliveryVolumeLitres: 30 }),
-            { ok: true, distanceKm: 12.5, manualVolumeLitres: 30 });
+            { ok: true, distanceKm: 12.5, distanceBeyondCbdKm: 12.5, manualVolumeLitres: 30,
+              manualWeightKg: 0, adjustmentKsh: 0, adjustmentNote: null });
         assert.strictEqual(parseDeliveryInput({ deliveryDistanceKm: -1 }).ok, false);
         assert.strictEqual(parseDeliveryInput({ deliveryVolumeLitres: 'abc' }).ok, false);
         assert.ok(DELIVERY_SCHEMA_SQL.some((x) => /delivery_fee_per_km/.test(x)));

@@ -83,12 +83,38 @@ const documentLines = (order = {}, kind = 'invoice') => {
     ];
     if (money.discount > 0) lines.push(`Discount: -${kes(money.discount)}`);
     if (money.taxPrice > 0) lines.push(`Tax: ${kes(money.taxPrice)}`);
-    if (Number(order.deliveryDistanceKm) > 0) lines.push(`Delivery distance: ${Number(order.deliveryDistanceKm)} km`);
+    const zoneName = order.shippingZoneName || order.shippingZone?.name;
+    const zoneAreas = order.shippingZoneAreas || order.shippingZone?.areas;
+    if (zoneName) {
+        lines.push(`Shipping zone: ${zoneName}${zoneAreas ? ` (${zoneAreas})` : ''}`);
+    }
+    const beyondCbdKm = Number(order.deliveryDistanceBeyondCbdKm ?? order.deliveryDistanceKm) || 0;
+    if (beyondCbdKm > 0) lines.push(`Delivery distance beyond Nairobi CBD: ${beyondCbdKm} km`);
     if (Number(order.deliveryVolumeLitres) > 0) lines.push(`Product volume: ${Number(order.deliveryVolumeLitres)} litres`);
+    const weightKg = Number(order.deliveryWeightKg) || (Array.isArray(order.deliveryBreakdown)
+        ? order.deliveryBreakdown.reduce((sum, b) => sum + (Number(b?.weightKg) || 0), 0) : 0);
+    if (weightKg > 0) lines.push(`Product weight: ${Math.round(weightKg * 100) / 100} kg (first 5 kg included in base fee)`);
     for (const b of (Array.isArray(order.deliveryBreakdown) ? order.deliveryBreakdown : [])) {
-        if (b && (b.distanceFee > 0 || b.volumeFee > 0)) {
-            lines.push(`Delivery (${b.storeName || 'vendor'}): base ${kes(b.baseFee)} + distance ${kes(b.distanceFee)} + volume ${kes(b.volumeFee)} = ${kes(b.fee)}`);
+        if (!b) continue;
+        if (b.zoneName || b.distanceFee > 0 || b.volumeFee > 0 || b.weightFee > 0) {
+            const parts = [`base ${kes(b.baseFee)}`];
+            if (b.distanceFee > 0) parts.push(`beyond-CBD distance ${kes(b.distanceFee)}`);
+            if (b.volumeFee > 0) parts.push(`volume ${kes(b.volumeFee)}`);
+            if (b.weightFee > 0) parts.push(`excess weight ${kes(b.weightFee)}`);
+            lines.push(`Delivery (${b.storeName || 'vendor'}${b.zoneName ? `, zone ${b.zoneName}` : ''}): ${parts.join(' + ')} = ${kes(b.fee)}`);
         }
+    }
+    const minimumAdjustment = Number(order.deliveryMinimumAdjustment)
+        || (Array.isArray(order.deliveryBreakdown)
+            ? order.deliveryBreakdown.reduce((sum, b) => sum + (Number(b?.minimumAdjustment) || 0), 0) : 0);
+    if (minimumAdjustment > 0) {
+        lines.push(`Nairobi CBD minimum delivery fee adjustment: ${kes(minimumAdjustment)} (minimum ${kes(order.deliveryMinimumFee ?? 200)})`);
+    }
+    const adjustmentKsh = Number(order.deliveryAdjustmentKsh)
+        || (Array.isArray(order.deliveryBreakdown)
+            ? order.deliveryBreakdown.reduce((sum, b) => sum + (Number(b?.adjustmentFee) || 0), 0) : 0);
+    if (adjustmentKsh > 0) {
+        lines.push(`Delivery adjustment: ${kes(adjustmentKsh)}${order.deliveryAdjustmentNote ? ` (${order.deliveryAdjustmentNote})` : ''}`);
     }
     lines.push(
         `Delivery fee (vendor): ${kes(money.deliveryFee)}`,
