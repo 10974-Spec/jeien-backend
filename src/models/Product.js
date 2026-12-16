@@ -1,4 +1,5 @@
 const { pool } = require('../config/db');
+const { ensureDeliverySchema } = require('../utils/delivery');
 
 const rowToProduct = (row) => {
     if (!row) return null;
@@ -30,6 +31,10 @@ const rowToProduct = (row) => {
         vendorStoreLogo: row.vendor_store_logo,
         vendorProfileImage: row.vendor_profile_image,
         vendorFollowersCount: row.vendor_followers_count,
+        vendorPhone: row.vendor_phone || null,
+        // Vendor's delivery fee (null = not set, flat-rate fallback).
+        vendorDeliveryFee: row.vendor_delivery_fee === null || row.vendor_delivery_fee === undefined
+            ? null : parseFloat(row.vendor_delivery_fee),
     };
 };
 
@@ -42,6 +47,8 @@ const rowToProductWithVendor = (row, vendorFields = 'name storeName') => {
         _id: row.vendor_id, id: row.vendor_id,
         name: row.vendor_name,
         storeName: row.vendor_store_name,
+        phone: row.vendor_phone || null,
+        deliveryFee: p.vendorDeliveryFee,
         ...(selectAll || vendorFields.includes('email') ? { email: row.vendor_email } : {}),
         ...(selectAll || vendorFields.includes('storeLogo') ? { storeLogo: row.vendor_store_logo } : {}),
         ...(selectAll || vendorFields.includes('profileImage') ? { profileImage: row.vendor_profile_image } : {}),
@@ -52,11 +59,13 @@ const rowToProductWithVendor = (row, vendorFields = 'name storeName') => {
 
 const Product = {
     async findById(id, populate = false) {
+        await ensureDeliverySchema(pool);
         if (populate) {
             const { rows } = await pool.query(
                 `SELECT p.*, u.name AS vendor_name, u.store_name AS vendor_store_name,
                   u.store_logo AS vendor_store_logo, u.profile_image AS vendor_profile_image,
-                  u.followers_count AS vendor_followers_count, u.email AS vendor_email
+                  u.followers_count AS vendor_followers_count, u.email AS vendor_email,
+                  u.phone AS vendor_phone, u.delivery_fee AS vendor_delivery_fee
                  FROM products p LEFT JOIN users u ON p.vendor_id = u.id
                  WHERE p.id = $1`, [id]
             );
@@ -66,9 +75,11 @@ const Product = {
         return rowToProduct(rows[0]);
     },
     async find(filter = {}, opts = {}) {
+        await ensureDeliverySchema(pool);
         let query = `SELECT p.*, u.name AS vendor_name, u.store_name AS vendor_store_name,
                       u.store_logo AS vendor_store_logo, u.profile_image AS vendor_profile_image,
-                      u.followers_count AS vendor_followers_count, u.email AS vendor_email
+                      u.followers_count AS vendor_followers_count, u.email AS vendor_email,
+                  u.phone AS vendor_phone, u.delivery_fee AS vendor_delivery_fee
                      FROM products p LEFT JOIN users u ON p.vendor_id = u.id WHERE 1=1`;
         const values = [];
 
@@ -186,3 +197,4 @@ const Product = {
 };
 
 module.exports = Product;
+module.exports.rowToProduct = rowToProduct; // exported for mock tests

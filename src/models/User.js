@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const { ensureAgreementSchema } = require('../utils/agreements');
+const { ensureDeliverySchema } = require('../utils/delivery');
 
 const rowToUser = (row) => {
     if (!row) return null;
@@ -15,6 +16,9 @@ const rowToUser = (row) => {
         followersCount: row.followers_count,
         idNumber: row.id_number, idImage: row.id_image,
         vendorStatus: row.vendor_status,
+        // Vendor's own delivery fee; null = not set (flat-rate fallback).
+        deliveryFee: row.delivery_fee === null || row.delivery_fee === undefined
+            ? null : parseFloat(row.delivery_fee),
         vendorAgreementVersion: row.vendor_agreement_version || null,
         vendorAgreementAcceptedAt: row.vendor_agreement_accepted_at || null,
         passwordResetToken: row.password_reset_token,
@@ -27,10 +31,12 @@ const rowToUser = (row) => {
 
 const User = {
     async findById(id) {
+        await ensureDeliverySchema(pool);
         const { rows } = await pool.query('SELECT * FROM users WHERE id = $1', [id]);
         return rowToUser(rows[0]);
     },
     async findOne(filter) {
+        await ensureDeliverySchema(pool);
         const keys = Object.keys(filter);
         if (keys.length === 0) return null;
 
@@ -63,6 +69,7 @@ const User = {
         return rowToUser(rows[0]);
     },
     async find(filter = {}) {
+        await ensureDeliverySchema(pool);
         let query = 'SELECT * FROM users WHERE 1=1';
         const values = [];
         const colMap = { role: 'role', vendorStatus: 'vendor_status' };
@@ -82,12 +89,12 @@ const User = {
         return rows.map(rowToUser);
     },
     async create(data) {
-        await ensureAgreementSchema(pool);
+        await ensureAgreementSchema(pool); await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             `INSERT INTO users (name, email, password, phone, profile_image, role, is_verified,
              store_name, store_description, store_logo, store_banner, id_number, id_image, vendor_status,
-             vendor_agreement_version, vendor_agreement_accepted_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
+             vendor_agreement_version, vendor_agreement_accepted_at, delivery_fee)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
             [
                 data.name, data.email || null, data.password || null, data.phone || null,
                 data.profileImage || '', data.role || 'user', data.isVerified || false,
@@ -96,19 +103,21 @@ const User = {
                 data.idNumber || null, data.idImage || null,
                 data.vendorStatus || 'pending',
                 data.vendorAgreementVersion || null, data.vendorAgreementAcceptedAt || null,
+                data.deliveryFee ?? null,
             ]
         );
         return rowToUser(rows[0]);
     },
     async save(user) {
-        await ensureAgreementSchema(pool);
+        await ensureAgreementSchema(pool); await ensureDeliverySchema(pool);
         const { rows } = await pool.query(
             `UPDATE users SET name=$1, email=$2, password=$3, phone=$4, profile_image=$5,
              role=$6, is_verified=$7, store_name=$8, store_description=$9, store_logo=$10,
              store_banner=$11, id_number=$12, id_image=$13, vendor_status=$14,
              password_reset_token=$15, password_reset_expires=$16, password_reset_reason=$17,
-             followers_count=$18, vendor_agreement_version=$19, vendor_agreement_accepted_at=$20, updated_at=NOW()
-             WHERE id=$21 RETURNING *`,
+             followers_count=$18, vendor_agreement_version=$19, vendor_agreement_accepted_at=$20,
+             delivery_fee=$21, updated_at=NOW()
+             WHERE id=$22 RETURNING *`,
             [
                 user.name, user.email || null, user.password || null, user.phone || null,
                 user.profileImage || '', user.role, user.isVerified || false,
@@ -121,6 +130,7 @@ const User = {
                 user.passwordResetReason || null,
                 user.followersCount || 0,
                 user.vendorAgreementVersion || null, user.vendorAgreementAcceptedAt || null,
+                user.deliveryFee ?? null,
                 user._id,
             ]
         );
@@ -130,10 +140,11 @@ const User = {
         await pool.query('DELETE FROM users WHERE id = $1', [id]);
     },
     async findByIdAndUpdate(id, data, opts = {}) {
+        await ensureDeliverySchema(pool);
         const colMap = {
             vendorStatus: 'vendor_status', isVerified: 'is_verified',
             name: 'name', email: 'email', phone: 'phone', role: 'role',
-            storeName: 'store_name',
+            storeName: 'store_name', deliveryFee: 'delivery_fee',
         };
         const sets = [];
         const values = [];
@@ -174,3 +185,4 @@ const User = {
 };
 
 module.exports = User;
+module.exports.rowToUser = rowToUser; // exported for mock tests

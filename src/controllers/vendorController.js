@@ -19,7 +19,8 @@ const getTopVendors = async (req, res) => {
                 bannerImage: vendor.storeBanner || 'https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&q=80&w=1200&h=400',
                 followersCount: vendor.followersCount,
                 productsCount,
-                description: vendor.storeDescription
+                description: vendor.storeDescription,
+                deliveryFee: vendor.deliveryFee ?? null
             };
         }));
 
@@ -59,6 +60,7 @@ const getVendorProfile = async (req, res) => {
                 location: vendor.location || "",
                 joined: new Date(vendor.createdAt).toDateString(),
                 description: vendor.storeDescription,
+                deliveryFee: vendor.deliveryFee ?? null,
                 isVerified: Boolean(vendor.isVerified && vendor.vendorStatus === 'approved'),
                 rating: reviewStats.rating,
                 reviews: reviewStats.reviews

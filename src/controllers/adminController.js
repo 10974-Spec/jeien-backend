@@ -7,6 +7,7 @@ const Product = require('../models/Product');
 const sendSMS = require('../utils/sms');
 const { reconcileOrders } = require('../utils/paymentReconciliation');
 const { publicOrder, buyerPhone, buyerName, buyerEmail } = require('../utils/guestCheckout');
+const { isCashOnDelivery } = require('../utils/delivery');
 const stripPassword = (u) => { if (!u) return u; const { password, passwordResetToken, ...rest } = u; return rest; };
 
 // ─── USER MANAGEMENT ──────────────────────────────────────────────────────────
@@ -176,7 +177,24 @@ const updateOrderStatus = async (req, res) => {
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ message: 'Order not found' });
         order.status = status;
-        if (status === 'paid' && !order.isPaid) { order.isPaid = true; order.paidAt = new Date().toISOString(); }
+        if (status === 'paid' && !order.isPaid) {
+            order.isPaid = true; order.paidAt = new Date().toISOString();
+            order.amountPaid = Number(order.totalPrice || 0);
+            order.deliveryFeePaid = true;
+            order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.balanceDue = 0;
+        }
+        // COD delivered via admin status: cash balance collected, same
+        // settle as PUT /orders/:id/deliver (admin override, no block).
+        if (status === 'delivered' && !order.isPaid && isCashOnDelivery(order.paymentMethod)) {
+            order.isPaid = true; order.paidAt = new Date().toISOString();
+            order.amountPaid = Number(order.totalPrice || 0);
+            order.deliveryFeePaid = true;
+            order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.balanceDue = 0;
+            order.paymentStatus = 'PAID';
+            order.invoiceStatus = 'PAID';
+        }
         const updated = await Order.save(order);
         const phone = buyerPhone(order);
         if (phone && ['paid', 'shipped', 'delivered', 'cancelled'].includes(status)) {

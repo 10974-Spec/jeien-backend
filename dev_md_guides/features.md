@@ -12,3 +12,9 @@
 - Manual contact config: settings seller_phone / seller_whatsapp / manual_payment_instructions / support_phone, or env SELLER_PHONE / SELLER_WHATSAPP / SUPPORT_PHONE / MANUAL_PAYMENT_INSTRUCTIONS. Vendor phone from order items is the default seller contact. Placeholder +254700000000 is treated as unconfigured.
 ## 2026-12-14 SEO/categories
 - Categories deduped by normalized name/slug (image preferred, ?all=1 raw), create rejects normalized dupes + auto-slug; product category match name/slug/plural, tag search fixed (unnest), reviewCount alias; dynamic GET /api/sitemap.xml. Test: node test.seo-categories.js.
+## 2026-12-16 delivery/COD
+- PUT /api/auth/profile {deliveryFee} (vendor): set own delivery fee 0..100000, null clears (flat_rate_shipping_fee fallback). Product/vendor payloads expose deliveryFee/vendorDeliveryFee.
+- POST /api/orders: delivery fee server-computed per distinct vendor (client shippingPrice ignored); response carries itemsPrice/deliveryFee/shippingPrice/amountPaid/balanceDue/deliveryFeePaid/paymentStatus.
+- POST /api/payments/stkpush: Cash on Delivery orders charge only the delivery fee upfront (purpose 'delivery', balance cash on delivery); others charge total (purpose 'full'). Zero-fee COD -> 400, skip STK.
+- GET /api/orders/:id/order-form?format=json|PDF: order form separate from invoice (amountPaidUpfront, balanceDueOnDelivery). Invoice JSON/PDF show Subtotal/Delivery fee (vendor)/Total/Amount paid/Balance due.
+- PUT /api/orders/:id/deliver: COD allowed once delivery fee paid upfront (or zero fee); marks paid with amountPaid=totalPrice.

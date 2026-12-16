@@ -72,7 +72,24 @@ const stubs = {
   'utils/paymentReconciliation': {
     reconcileOrder: async (o) => o,
     reconcileOrders: async (orders) => { state.reconcileCalls++; return orders; },
-    createReconciler: require('./src/utils/paymentReconciliation').createReconciler,
+    // Load the real reconciler with axios stubbed: it pulls in
+    // darajaHttp, which binds axios at load time — without this the
+    // mock STK push would use the real axios and hit the network.
+    createReconciler: (() => {
+      const orig = Module._load;
+      Module._load = function (request, parent, isMain) {
+        if (request === 'axios') return {
+          post: async (url, data) => {
+            state.axiosCalls.push({ url, data });
+            return { data: { CheckoutRequestID: 'ws_CO_MOCK', MerchantRequestID: 'm1', ResponseCode: '0' } };
+          },
+          get: async () => ({ data: { access_token: 'mock-token' } }),
+        };
+        return orig.apply(this, arguments);
+      };
+      try { return require('./src/utils/paymentReconciliation').createReconciler; }
+      finally { Module._load = orig; }
+    })(),
   },
   axios: {
     post: async (url, data) => {
@@ -114,7 +131,7 @@ const call = async (handler, req) => {
   return { code, body };
 };
 const seedProduct = (over = {}) => {
-  const p = { _id: 'prod1', name: 'Shoes', price: 500, stock: 5, images: ['a.jpg'], vendor: 'v1', isApproved: true, isActive: true, ...over };
+  const p = { _id: 'prod1', name: 'Shoes', price: 500, stock: 5, images: ['a.jpg'], vendor: 'v1', vendorDeliveryFee: 100, isApproved: true, isActive: true, ...over };
   state.products.set(p._id, p); return p;
 };
 const seedOrder = (over = {}) => {
@@ -188,7 +205,8 @@ const seedOrder = (over = {}) => {
     body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 2, price: 1 }], shippingPrice: 100, totalPrice: 1, itemsPrice: 2, shippingAddress: { town: 'Nairobi' } },
   });
   assert.strictEqual(r.code, 201);
-  assert.strictEqual(r.body.totalPrice, 1100, 'tampered total ignored: 2×500+100');
+  assert.strictEqual(r.body.totalPrice, 1100, 'tampered total ignored: 2x500 + vendor delivery fee 100 (client shippingPrice ignored)');
+  assert.strictEqual(r.body.deliveryFee, 100); assert.strictEqual(r.body.shippingPrice, 100);
   assert.strictEqual(r.body.orderItems[0].price, 500);
   r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 99 }] } });
   assert.strictEqual(r.code, 400, 'over-stock rejected');
@@ -199,7 +217,7 @@ const seedOrder = (over = {}) => {
   assert.strictEqual(r.code, 400, 'pending product cannot be bought');
   state.settings.set('coupon_SAVE10', JSON.stringify({ code: 'SAVE10', discountType: 'percentage', discountValue: 10, isActive: true }));
   r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 2 }], couponCode: 'save10' } });
-  assert.strictEqual(r.code, 201); assert.strictEqual(r.body.totalPrice, 900, 'server-validated coupon');
+  assert.strictEqual(r.code, 201); assert.strictEqual(r.body.totalPrice, 1000, 'server-validated coupon: 900 items + 100 vendor delivery fee');
   r = await call(orders.addOrderItems, { user: { _id: 'b' }, body: { buyerAgreementAccepted: true, orderItems: [{ product: 'prod1', quantity: 1 }], couponCode: 'NOPE' } });
   assert.strictEqual(r.code, 400, 'unknown coupon rejected');
   console.log('PASS checkout: DB pricing, stock/pending/qty guards, coupon server-side');

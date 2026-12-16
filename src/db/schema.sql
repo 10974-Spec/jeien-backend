@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
     id_number VARCHAR(100),
     id_image TEXT,
     vendor_status VARCHAR(20) DEFAULT 'pending' CHECK (vendor_status IN ('pending', 'approved', 'rejected', 'suspended')),
+    -- Vendor's own delivery fee; NULL = not set (flat_rate_shipping_fee fallback)
+    delivery_fee NUMERIC(12,2),
     password_reset_token TEXT,
     password_reset_expires TIMESTAMPTZ,
     password_reset_reason TEXT,
@@ -79,6 +81,14 @@ CREATE TABLE IF NOT EXISTS orders (
     payment_method VARCHAR(50) DEFAULT 'M-Pesa',
     payment_result JSONB DEFAULT '{}',
     total_price NUMERIC(12,2) NOT NULL DEFAULT 0,
+    -- Money breakdown (server-computed; shipping_price = vendor delivery fee)
+    items_price NUMERIC(12,2),
+    shipping_price NUMERIC(12,2) DEFAULT 0,
+    tax_price NUMERIC(12,2) DEFAULT 0,
+    discount NUMERIC(12,2) DEFAULT 0,
+    amount_paid NUMERIC(12,2) DEFAULT 0,
+    delivery_fee_paid BOOLEAN DEFAULT false,
+    delivery_paid_at TIMESTAMPTZ,
     is_paid BOOLEAN DEFAULT false,
     paid_at TIMESTAMPTZ,
     status VARCHAR(30) DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded', 'Cancelled')),
@@ -111,6 +121,8 @@ CREATE TABLE IF NOT EXISTS payments (
     merchant_request_id VARCHAR(255) NOT NULL,
     mpesa_receipt_number VARCHAR(100),
     status VARCHAR(20) DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed', 'cancelled')),
+    -- 'full' settles the order; 'delivery' = COD upfront delivery-fee payment
+    purpose VARCHAR(20) DEFAULT 'full',
     result_desc TEXT,
     transaction_date TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW()
@@ -281,3 +293,21 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_token_hash TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_guest BOOLEAN DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_orders_guest_phone ON orders(guest_phone);
 ALTER TABLE payments ALTER COLUMN user_id DROP NOT NULL;
+
+-- Delivery-fee / Cash-on-Delivery upgrade for existing databases
+-- (idempotent; the server also applies these lazily via
+-- ensureDeliverySchema on connect/first use).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_price NUMERIC(12,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_price NUMERIC(12,2) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tax_price NUMERIC(12,2) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount NUMERIC(12,2) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS amount_paid NUMERIC(12,2) DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee_paid BOOLEAN DEFAULT false;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_paid_at TIMESTAMPTZ;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS purpose VARCHAR(20) DEFAULT 'full';
+-- Agreement columns (also applied lazily via ensureAgreementSchema).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS vendor_agreement_version VARCHAR(32);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS vendor_agreement_accepted_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_agreement_version VARCHAR(32);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_agreement_accepted_at TIMESTAMPTZ;

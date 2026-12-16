@@ -87,7 +87,7 @@ const call = async (handler, req) => {
 };
 const seedProduct = (over = {}) => {
   const p = { _id: 'prod1', name: 'Shoes', price: 500, stock: 5, images: ['a.jpg'],
-    vendor: 'v1', vendorName: 'Amina', vendorStoreName: 'Amina Shop',
+    vendor: 'v1', vendorName: 'Amina', vendorStoreName: 'Amina Shop', vendorDeliveryFee: 100,
     vendorPhone: '0798765432', isApproved: true, isActive: true, ...over };
   state.products.set(p._id, p); return p;
 };
@@ -110,7 +110,7 @@ const guestBody = (over = {}) => ({
   assert.strictEqual(r.body.guestPhone, '+254712345678');
   assert.strictEqual(r.body.guestEmail, null, 'no email stored, none fabricated');
   assert.strictEqual(r.body.guest.email, null);
-  assert.strictEqual(r.body.totalPrice, 1100, 'server total 2x500+100');
+  assert.strictEqual(r.body.totalPrice, 1100, 'server total 2x500 + vendor delivery fee 100 (client shippingPrice ignored)');
   assert.ok(r.body.guestToken && r.body.guestToken.length >= 32, 'tracking token returned once');
   assert.ok(!('guestTokenHash' in r.body), 'token hash never leaves the API');
   assert.strictEqual(r.body.tracking.phone, '+254712345678');

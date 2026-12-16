@@ -6,6 +6,7 @@ const {
     getOrderById,
     trackGuestOrder,
     getOrderInvoice,
+    getOrderForm,
     updateOrderToPaid,
     updateOrderToDelivered,
     updateOrderToCompleted,
@@ -34,6 +35,7 @@ router.route('/vendor').get(protect, vendor, getVendorOrders);
 router.route('/track').post(guestLimiter, optionalProtect, trackGuestOrder);
 router.route('/track/:id').get(guestLimiter, optionalProtect, trackGuestOrder);
 router.route('/:id/invoice').get(guestLimiter, optionalProtect, getOrderInvoice);
+router.route('/:id/order-form').get(guestLimiter, optionalProtect, getOrderForm);
 router.route('/:id').get(optionalProtect, getOrderById);
 // Manual mark-paid is admin-only; buyers pay via M-Pesa callback/reconciliation.
 router.route('/:id/pay').put(protect, admin, updateOrderToPaid);
