@@ -57,14 +57,16 @@ const parseShippingZoneInput = (body = {}, { partial = false } = {}) => {
     }
 
     const rawAreas = firstDefined(body.areas, body.regions, body.area, body.region);
-    if (rawAreas !== undefined) {
+    if (rawAreas !== undefined && !(typeof rawAreas === 'string' && !rawAreas.trim())) {
         const areas = parseAreas(rawAreas);
         if (!areas) {
-            return { ok: false, message: 'Shipping zone areas/regions are required (text or list of area names)' };
+            return { ok: false, message: 'Shipping zone areas/regions must be text or a list of area names' };
         }
         value.areas = areas;
     } else if (!partial) {
-        return { ok: false, message: 'Shipping zone areas/regions are required' };
+        // Areas are optional in the forms: default to the zone name
+        // (e.g. "Nairobi CBD" covers Nairobi CBD) instead of erroring.
+        value.areas = value.name;
     }
 
     const rawFee = firstDefined(body.baseRate, body.rate, body.fee, body.base_rate, body.shippingFee);
@@ -78,18 +80,6 @@ const parseShippingZoneInput = (body = {}, { partial = false } = {}) => {
         value.baseRate = 0;
     }
 
-    const rawFreeAbove = firstDefined(body.freeAbove, body.free_above);
-    if (rawFreeAbove !== undefined) {
-        if (rawFreeAbove === null || rawFreeAbove === '') {
-            value.freeAbove = null;
-        } else {
-            const n = Number(rawFreeAbove);
-            if (typeof rawFreeAbove === 'boolean' || !Number.isFinite(n) || n < 0) {
-                return { ok: false, message: 'freeAbove must be a number of 0 or more, or null' };
-            }
-            value.freeAbove = round2(n);
-        }
-    }
 
     const rawActive = firstDefined(body.isActive, body.active, body.is_active);
     if (rawActive !== undefined) {
@@ -130,7 +120,6 @@ const publicZone = (zone) => {
         name: zone.name,
         areas, regions: areas,
         baseRate, rate: baseRate, fee: baseRate,
-        freeAbove: zone.freeAbove ?? zone.free_above ?? null,
         isActive, active: isActive,
         vendorId,
         ownerId: vendorId,
@@ -333,12 +322,12 @@ const SHIPPING_ZONE_SCHEMA_SQL = [
         name VARCHAR(255) NOT NULL,
         areas TEXT NOT NULL,
         base_rate NUMERIC(10,2) NOT NULL DEFAULT 0,
-        free_above NUMERIC(10,2),
         is_active BOOLEAN DEFAULT true,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
     )`,
     'ALTER TABLE shipping_zones ADD COLUMN IF NOT EXISTS vendor_id UUID REFERENCES users(id) ON DELETE CASCADE',
+    'ALTER TABLE shipping_zones DROP COLUMN IF EXISTS free_above',
     'CREATE INDEX IF NOT EXISTS idx_shipping_zones_vendor ON shipping_zones(vendor_id)',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_zone_id UUID REFERENCES shipping_zones(id) ON DELETE SET NULL',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_zone_name VARCHAR(255)',

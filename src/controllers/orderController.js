@@ -202,7 +202,7 @@ const addOrderItems = async (req, res) => {
         // fee per km + fee per litre; the buyer manually fills the
         // delivery distance (and total product volume when products carry
         // none). Admin fallback rates apply per vendor who set none.
-        // No "free delivery" concept.
+        // Delivery is always charged.
         // Shipping zones (Dukani-like): when active platform/vendor zones
         // exist for a vendor in the cart, the buyer must select one per
         // vendor ({shippingZoneSelections:[{vendorId,zoneId}]}, or a

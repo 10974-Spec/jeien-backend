@@ -1,6 +1,6 @@
 // Delivery-fee + Cash-on-Delivery money logic.
 //
-// There is no "free delivery" concept: each vendor may set their own
+// Delivery is always charged: each vendor may set their own
 // delivery fee (users.delivery_fee) or shipping zones, and every order
 // carries at least the Nairobi CBD base/minimum delivery fee of
 // KSh 200 (orders under 5 kg; distance beyond the CBD and excess
@@ -46,7 +46,7 @@ const isCashOnDelivery = (paymentMethod) => {
 
 // Sum the per-vendor fees for the distinct vendors in a cart. A vendor
 // with no fee set (null) falls back to the flat-rate setting; a vendor
-// who explicitly set 0 charges 0 (their choice, not "free delivery").
+// who explicitly set 0 charges 0 (their choice).
 const computeDeliveryFee = (vendorFees, flatRate) => {
     const flat = Number.isFinite(Number(flatRate)) && Number(flatRate) > 0
         ? Number(flatRate) : 0;

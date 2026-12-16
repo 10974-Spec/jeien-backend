@@ -524,7 +524,7 @@ const createShippingZone = async (req, res) => {
         });
         res.status(201).json(publicZone(zone));
     } catch (e) {
-        if (['22P02', '23503'].includes(e.code)) {
+        if (['22P02', '23503', '23505'].includes(e.code)) {
             return res.status(400).json({ message: 'vendorId must be an existing vendor, or null for a platform zone' });
         }
         res.status(500).json({ message: e.message });
@@ -543,7 +543,7 @@ const updateShippingZone = async (req, res) => {
         if (!zone) return res.status(404).json({ message: 'Zone not found' });
         res.json(publicZone(zone));
     } catch (e) {
-        if (['22P02', '23503'].includes(e.code)) {
+        if (['22P02', '23503', '23505'].includes(e.code)) {
             return res.status(400).json({ message: 'vendorId must be an existing vendor, or null for a platform zone' });
         }
         res.status(500).json({ message: e.message });

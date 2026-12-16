@@ -225,7 +225,6 @@ CREATE TABLE IF NOT EXISTS shipping_zones (
     name VARCHAR(255) NOT NULL,
     areas TEXT NOT NULL,
     base_rate NUMERIC(10,2) NOT NULL DEFAULT 0,
-    free_above NUMERIC(10,2),
     is_active BOOLEAN DEFAULT true,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
