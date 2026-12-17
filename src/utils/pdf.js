@@ -100,45 +100,35 @@ const documentLines = (order = {}, kind = 'invoice') => {
     const weightKg = Number(order.deliveryWeightKg) || (Array.isArray(order.deliveryBreakdown)
         ? order.deliveryBreakdown.reduce((sum, b) => sum + (Number(b?.weightKg) || 0), 0) : 0);
     if (weightKg > 0) lines.push(`Product weight: ${Math.round(weightKg * 100) / 100} kg (first 5 kg included in base fee)`);
-    for (const b of (Array.isArray(order.deliveryBreakdown) ? order.deliveryBreakdown : [])) {
-        if (!b) continue;
-        if (b.zoneName || b.distanceFee > 0 || b.volumeFee > 0 || b.weightFee > 0) {
-            const parts = [`base ${kes(b.baseFee)}`];
-            if (b.distanceFee > 0) parts.push(`beyond-CBD distance ${kes(b.distanceFee)}`);
-            if (b.volumeFee > 0) parts.push(`volume ${kes(b.volumeFee)}`);
-            if (b.weightFee > 0) parts.push(`excess weight ${kes(b.weightFee)}`);
-            lines.push(`Delivery (${b.storeName || 'vendor'}${b.zoneName ? `, zone ${b.zoneName}` : ''}): ${parts.join(' + ')} = ${kes(b.fee)}`);
-        }
-    }
-    const minimumAdjustment = Number(order.deliveryMinimumAdjustment)
-        || (Array.isArray(order.deliveryBreakdown)
-            ? order.deliveryBreakdown.reduce((sum, b) => sum + (Number(b?.minimumAdjustment) || 0), 0) : 0);
-    if (minimumAdjustment > 0) {
-        lines.push(`Nairobi CBD minimum delivery fee adjustment: ${kes(minimumAdjustment)} (minimum ${kes(order.deliveryMinimumFee ?? 200)})`);
-    }
-    const adjustmentKsh = Number(order.deliveryAdjustmentKsh)
-        || (Array.isArray(order.deliveryBreakdown)
-            ? order.deliveryBreakdown.reduce((sum, b) => sum + (Number(b?.adjustmentFee) || 0), 0) : 0);
-    if (adjustmentKsh > 0) {
-        lines.push(`Delivery adjustment: ${kes(adjustmentKsh)}${order.deliveryAdjustmentNote ? ` (${order.deliveryAdjustmentNote})` : ''}`);
-    }
+    // Delivery fee appears exactly ONCE below. Per-vendor breakdown,
+    // minimum-fee and adjustment amounts are components of that single
+    // fee — repeating them as extra money lines made buyers think the
+    // KSh 200 fee was charged several times.
+    if (order.deliveryAdjustmentNote) lines.push(`Delivery adjustment note: ${order.deliveryAdjustmentNote} (included in delivery fee)`);
     lines.push(
         `Delivery fee: ${kes(money.deliveryFee)}`,
         `Total: ${kes(money.totalPrice)}`,
     );
     if (cod) {
+        // COD truth is deposit + balance-on-delivery (= total). Never add
+        // a generic balance-due line here: before the deposit is paid
+        // total-amountPaid is the whole total, which buyers read as the
+        // on-delivery balance (975 deposit + "balance 1950" bug).
+        lines.push(money.depositPaid
+            ? `50% deposit paid: ${kes(money.depositAmount)}`
+            : `50% deposit due now: ${kes(money.amountDueNow)}`);
+        lines.push(`50% balance due on delivery: ${kes(money.balanceDueOnDelivery)}`);
+        lines.push(`${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`);
+    } else {
         lines.push(
-            `50% deposit due now: ${kes(money.depositAmount)}`,
-            `50% balance due on delivery: ${kes(money.balanceDueOnDelivery)}`,
+            `Pay upfront (100%): ${kes(money.totalPrice)}`,
+            `${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`,
+            `${isForm ? 'Balance due on delivery' : 'Balance Due'}: ${kes(money.balanceDue)}`,
         );
     }
-    lines.push(
-        `${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`,
-        `${isForm ? 'Balance due on delivery' : 'Balance Due'}: ${kes(money.balanceDue)}`,
-    );
     if (cod) {
         lines.push(money.depositPaid
-            ? `Cash on Delivery: 50% deposit paid; pay the remaining balance of ${kes(money.balanceDue)} when your order is delivered.`
+            ? `Cash on Delivery: 50% deposit paid; pay the remaining balance of ${kes(money.balanceDueOnDelivery)} when your order is delivered.`
             : `Cash on Delivery: pay the 50% deposit of ${kes(money.amountDueNow)} now via M-Pesa, then pay the remaining 50% (${kes(money.balanceDueOnDelivery)}) when your order is delivered.`);
     }
     return lines;
