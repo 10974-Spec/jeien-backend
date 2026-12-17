@@ -1,6 +1,7 @@
 const { darajaPost, formatDarajaError, describeDarajaError } = require('../utils/darajaHttp');
 const {
-    isCashOnDelivery, orderDeliveryFee, orderBalanceDue, applyPaymentToOrder, round2,
+    isCashOnDelivery, orderDeliveryFee, orderBalanceDue, orderAmountPaid,
+    applyPaymentToOrder, paymentPlanFor, paymentStatusFor, round2,
 } = require('../utils/delivery');
 const getMpesaToken = require('../utils/mpesaToken');
 const sendSMS = require('../utils/sms');
@@ -82,20 +83,24 @@ const initiateStkPush = async (req, res) => {
     if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
         return res.status(400).json({ message: `Order is ${order.status}` });
     }
-    // Cash on Delivery: only the vendor delivery fee is paid upfront via
-    // M-Pesa (purpose 'delivery'); the balance is cash on delivery. Every
-    // other method pays the full total (purpose 'full'). Amounts are
-    // server-derived either way — a client amount is never trusted.
+    // Cash on Delivery: a 50% deposit of the server-computed total is
+    // paid now via M-Pesa (purpose 'deposit'); the remaining 50% is paid
+    // on delivery. Every other method pays 100% upfront (purpose
+    // 'full'). Amounts are recomputed from the stored order total either
+    // way — a client amount/deposit is never trusted. A legacy partial
+    // payment (old delivery-fee-only COD) counts toward the deposit, so
+    // only the unpaid part of the 50% is charged.
     const cod = isCashOnDelivery(order.paymentMethod);
     const deliveryFee = orderDeliveryFee(order);
-    const purpose = cod ? 'delivery' : 'full';
-    if (cod && order.deliveryFeePaid) {
-        return res.status(400).json({ message: 'Delivery fee already paid upfront. Pay the balance in cash on delivery.' });
+    const plan = paymentPlanFor(order);
+    const purpose = cod ? 'deposit' : 'full';
+    if (cod && plan.amountDueNow <= 0) {
+        return res.status(400).json({
+            message: '50% deposit already paid. Pay the remaining balance on delivery.',
+            ...plan, amountPaid: orderAmountPaid(order), balanceDue: orderBalanceDue(order),
+        });
     }
-    if (cod && !(deliveryFee > 0)) {
-        return res.status(400).json({ message: 'No delivery fee to pay upfront for this order. Pay the full amount in cash on delivery.' });
-    }
-    const chargeAmount = cod ? deliveryFee : Number(order.totalPrice);
+    const chargeAmount = plan.amountDueNow;
     const amount = Math.ceil(chargeAmount);
     if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ message: 'Order total is not payable' });
 
@@ -138,7 +143,7 @@ const initiateStkPush = async (req, res) => {
             PhoneNumber: darajaPhone,
             CallBackURL: callbackUrl,
             AccountReference: `Order ${orderId}`,
-            TransactionDesc: cod ? 'Delivery fee for Order' : 'Payment for Order',
+            TransactionDesc: cod ? '50% deposit for Order' : 'Payment for Order',
         };
 
         // darajaPost falls back default -> IPv6 -> IPv4 on network errors
@@ -197,10 +202,17 @@ const initiateStkPush = async (req, res) => {
             ...response.data,
             orderId, phoneNumber: normalizedPhone,
             purpose, amount, deliveryFee,
-            balanceDue: cod ? round2(Math.max(0, Number(order.totalPrice || 0) - deliveryFee)) : 0,
+            ...plan,
+            amountPaid: orderAmountPaid(order),
+            // Balance left after this charge lands (STK rounds up to
+            // whole KSh, so this may be under the exact other 50%).
+            balanceDue: round2(Math.max(0,
+                Number(order.totalPrice || 0) - orderAmountPaid(order) - amount)),
+            balanceDueOnDelivery: cod ? round2(Math.max(0,
+                Number(order.totalPrice || 0) - orderAmountPaid(order) - amount)) : 0,
             message: cod
-                ? `M-Pesa STK prompt sent to ${normalizedPhone} for the delivery fee of KSh ${amount}. Pay the balance in cash on delivery. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`
-                : `M-Pesa STK prompt sent to ${normalizedPhone}. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`,
+                ? `M-Pesa STK prompt sent to ${normalizedPhone} for the 50% deposit of KSh ${amount}. Pay the remaining balance on delivery. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`
+                : `M-Pesa STK prompt sent to ${normalizedPhone} for the full amount of KSh ${amount}. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`,
             sellerContact: manual.sellers,
             supportContact: manual.support,
             manualInstructions: manual.manualInstructions,
@@ -241,9 +253,11 @@ const mpesaCallback = async (req, res) => {
             // Reconcile instead of short-circuiting, or the order would stay
             // PENDING/Unpaid forever despite the customer having paid.
             const existingOrder = await Order.findById(payment.order);
-            const needsApply = existingOrder && (payment.purpose === 'delivery'
-                ? !existingOrder.deliveryFeePaid
-                : !existingOrder.isPaid);
+            const needsApply = existingOrder && (payment.purpose === 'deposit'
+                ? !paymentPlanFor(existingOrder).depositPaid
+                : payment.purpose === 'delivery'
+                    ? !existingOrder.deliveryFeePaid
+                    : !existingOrder.isPaid);
             if (needsApply) {
                 applyPaymentToOrder(existingOrder, payment, payment.amount);
                 await Order.save(existingOrder);
@@ -279,9 +293,10 @@ const mpesaCallback = async (req, res) => {
             payment.resultDesc = ResultDesc;
             await Payment.save(payment);
 
-            // Update Order, purpose-aware: a COD delivery payment marks
-            // the delivery fee paid and adds to amountPaid, but does NOT
-            // mark the order paid — the balance is cash on delivery.
+            // Update Order, purpose-aware: a COD 50% deposit (or legacy
+            // delivery-fee) payment adds to amountPaid and marks the
+            // deposit paid, but does NOT mark the order paid — the
+            // remaining 50% is due on delivery.
             const order = await Order.findById(payment.order);
             if (order) {
                 applyPaymentToOrder(order, payment, paidAmount ?? payment.amount);
@@ -295,7 +310,7 @@ const mpesaCallback = async (req, res) => {
                     };
                 }
                 await Order.save(order);
-                console.log(`[M-Pesa] Order ${order._id} ${payment.purpose === 'delivery' ? 'delivery fee PAID' : 'marked PAID'} (receipt ${mpesaReceiptItem?.Value || 'n/a'}, paymentStatus=${order.paymentStatus}, balanceDue=${order.balanceDue})`);
+                console.log(`[M-Pesa] Order ${order._id} ${payment.purpose === 'deposit' ? '50% deposit PAID' : payment.purpose === 'delivery' ? 'delivery fee PAID' : 'marked PAID'} (receipt ${mpesaReceiptItem?.Value || 'n/a'}, paymentStatus=${order.paymentStatus}, balanceDue=${order.balanceDue})`);
 
                 // Format Phone Number for SMS (ensure starting with +)
                 const rawPhone = payment.phoneNumber?.toString() || buyerPhone(order);
@@ -305,8 +320,10 @@ const mpesaCallback = async (req, res) => {
                     else if (smsPhone.startsWith('254')) smsPhone = '+' + smsPhone;
                     else if (!smsPhone.startsWith('+')) smsPhone = '+' + smsPhone;
 
-                    const msg = payment.purpose === 'delivery'
-                        ? `Dear customer, the delivery fee of KSh ${payment.amount} for your Jeien order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the balance of KSh ${order.balanceDue} in cash on delivery, and contact the seller manually to confirm delivery. Thank you!`
+                    const msg = payment.purpose === 'deposit'
+                        ? `Dear customer, the 50% deposit of KSh ${payment.amount} for your Jeien order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the remaining balance of KSh ${order.balanceDue} on delivery. Thank you!`
+                        : payment.purpose === 'delivery'
+                        ? `Dear customer, the delivery fee of KSh ${payment.amount} for your Jeien order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the balance of KSh ${order.balanceDue} on delivery. Thank you!`
                         : `Dear customer, your Jeien order ${order._id.toString().slice(-8).toUpperCase()} of KSh ${payment.amount} has been paid successfully. Please contact the seller manually to confirm delivery. Thank you!`;
                     // Fail-soft + skipped when SMS is not configured.
                     try { await sendSMS(smsPhone, msg); } catch (_) {}
@@ -345,8 +362,9 @@ const getPaymentStatus = async (req, res) => {
             status: order.status,
             isPaid: Boolean(order.isPaid),
             paidAt: order.paidAt || null,
-            paymentStatus: order.paymentStatus || (order.isPaid ? 'PAID' : (order.deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING')),
-            invoiceStatus: order.invoiceStatus || order.paymentStatus || (order.isPaid ? 'PAID' : 'PENDING'),
+            paymentStatus: paymentStatusFor(order),
+            invoiceStatus: paymentStatusFor(order),
+            ...paymentPlanFor(order),
             totalPrice: order.totalPrice,
             deliveryFee: orderDeliveryFee(order),
             shippingPrice: orderDeliveryFee(order),

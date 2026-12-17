@@ -4,6 +4,7 @@
 const crypto = require('crypto');
 const { normalizePhone } = require('./vendorOtp');
 const { orderShippingZone, selectionsFromBreakdown } = require('./shippingZones');
+const { paymentPlanFor, paymentStatusFor } = require('./delivery');
 
 const clean = (v, max = 300) => {
     if (v === undefined || v === null) return null;
@@ -133,6 +134,11 @@ const publicOrder = (order) => {
     const shippingZone = orderShippingZone(order);
     return {
         ...rest,
+        // Payment plan recomputed server-side from the stored total:
+        // COD = 50% deposit now + 50% on delivery; else 100% upfront.
+        ...paymentPlanFor(order),
+        paymentStatus: paymentStatusFor(order),
+        invoiceStatus: paymentStatusFor(order),
         // Shipping-zone snapshot + per-vendor selections as charged.
         shippingZoneId: shippingZone ? shippingZone.id : null,
         shippingZoneName: shippingZone ? shippingZone.name : null,

@@ -405,16 +405,19 @@ const loadModel = (rel) => {
     const codZoneOrder = state.orders.get(r.body._id);
     console.log('PASS checkout zone: required 400, single platform zone, snapshot + adjustment');
 
-    // COD upfront STK charges the zone-inclusive delivery fee.
+    // COD STK charges the 50% deposit of the zone-inclusive total
+    // (1330 / 2 = 665), not the delivery fee alone.
     r = await call(payments.initiateStkPush, {
         user: { _id: 'buyer1', role: 'user' },
         body: { orderId: codZoneOrder._id, phoneNumber: '0712345678', amount: 1 },
     });
     assert.strictEqual(r.code, 200, JSON.stringify(r.body));
-    assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 330,
-        'COD upfront = delivery fee incl zone/beyond-CBD/adjustment');
-    assert.strictEqual(r.body.purpose, 'delivery');
-    console.log('PASS COD: upfront fee includes zone + beyond-CBD + adjustment');
+    assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 665,
+        'COD deposit = 50% of total incl zone/beyond-CBD/adjustment');
+    assert.strictEqual(r.body.purpose, 'deposit');
+    assert.strictEqual(r.body.depositAmount, 665);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 665);
+    console.log('PASS COD: 50% deposit of zone-inclusive total, 50% on delivery');
 
     // Invoice + order-form JSON/PDF show the zone.
     codZoneOrder.orderItems = [{ _id: 'i1', vendor: 'v1', name: 'Shoes', price: 1000, quantity: 1, vendorName: 'Amina', vendorPhone: '0798765432' }];
@@ -437,7 +440,7 @@ const loadModel = (rel) => {
     assert.match(lines, /beyond Nairobi CBD: 4 km/);
     assert.match(lines, /Product weight: 3 kg/);
     assert.match(lines, /Delivery adjustment: KSh 50\.00 \(gate fee\)/);
-    assert.match(lines, /Delivery fee \(vendor\): KSh 330\.00/);
+    assert.match(lines, /Delivery fee: KSh 330\.00/);
     console.log('PASS invoice/order-form: zone, beyond-CBD, weight, adjustment shown');
 
     // ---- Checkout: per-vendor selections, wrong/inactive/unknown ----

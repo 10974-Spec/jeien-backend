@@ -16,7 +16,7 @@
 // leaves the order exactly as it was. Reconciliation must never break an
 // order read, so all failures are logged and swallowed.
 const { darajaPost, formatDarajaError } = require('./darajaHttp');
-const { applyPaymentToOrder, isCashOnDelivery, orderDeliveryFee } = require('./delivery');
+const { applyPaymentToOrder, isCashOnDelivery, orderDeliveryFee, codDepositAmount, orderAmountPaid, depositCovered } = require('./delivery');
 const getMpesaToken = require('./mpesaToken');
 const Payment = require('../models/Payment');
 const Order = require('../models/Order');
@@ -72,6 +72,8 @@ const createReconciler = (deps) => {
         if (Number(order.totalPrice) > 0) order.amountPaid = Number(order.totalPrice);
         order.deliveryFeePaid = true;
         order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+        order.depositPaid = true;
+        order.depositPaidAt = order.depositPaidAt || order.paidAt;
         order.balanceDue = 0;
         // Invoice UIs key off status/paymentStatus, not isPaid alone. A paid
         // order left at pending (any casing) must read PAID everywhere.
@@ -83,14 +85,15 @@ const createReconciler = (deps) => {
         return order;
     };
 
-    // COD upfront delivery-fee payment: mark the delivery fee paid and
-    // add to amountPaid, but do NOT mark the order paid (balance is cash
-    // on delivery) unless the payment covers the whole total.
-    const markDeliveryPaid = async (order, payment, source) => {
+    // COD partial payment (50% deposit, or legacy delivery fee): add to
+    // amountPaid and mark the deposit paid, but do NOT mark the order
+    // paid (remaining 50% is due on delivery) unless the payment covers
+    // the whole total.
+    const markPartialPaid = async (order, payment, source) => {
         applyPaymentToOrder(order, payment, payment.amount,
             payment.transactionDate || payment.createdAt || new Date(deps.now()).toISOString());
         await deps.Order.save(order);
-        console.log(`[M-Pesa] Reconciled order ${order._id} delivery fee PAID, balance due ${order.balanceDue} (${source})`);
+        console.log(`[M-Pesa] Reconciled order ${order._id} ${payment.purpose} PAID (${order.paymentStatus}), balance due ${order.balanceDue} (${source})`);
         return order;
     };
 
@@ -111,19 +114,26 @@ const createReconciler = (deps) => {
 
             // A completed FULL payment for less than the order total (e.g.
             // an old client-priced STK push) must not settle the invoice.
-            // A completed DELIVERY payment (COD upfront fee) is checked
-            // against the delivery fee instead — it is supposed to be
-            // less than the total, and coversTotal must not block it from
-            // reconciling the delivery status.
+            // A completed DEPOSIT payment (COD 50%) is checked against
+            // the deposit still due instead — it is supposed to be less
+            // than the total, and coversTotal must not block it. A legacy
+            // DELIVERY payment is checked against the delivery fee.
             const coversTotal = (p) => !(Number(order.totalPrice) > 0 && Number(p.amount) > 0)
-                || Number(p.amount) + 0.01 >= Number(order.totalPrice);
+                || Number(p.amount) + orderAmountPaid(order) + 0.01 >= Number(order.totalPrice);
             const deliveryFee = orderDeliveryFee(order);
             const coversDeliveryFee = (p) => !(deliveryFee > 0 && Number(p.amount) > 0)
                 || Number(p.amount) + 0.01 >= deliveryFee;
-            const isDelivery = (p) => p.purpose === 'delivery';
+            const deposit = codDepositAmount(order);
+            const coversDeposit = (p) => deposit > 0 && Number(p.amount) > 0
+                && orderAmountPaid(order) + Number(p.amount) + 0.01 >= deposit;
+            const isPartial = (p) => ['deposit', 'delivery'].includes(p.purpose);
+            const partialCovers = (p) => (p.purpose === 'deposit'
+                ? coversDeposit(p) : coversDeliveryFee(p));
+            const partialApplied = (p) => (p.purpose === 'deposit'
+                ? depositCovered(order) : Boolean(order.deliveryFeePaid));
 
             // Layer 1: payment completed, order never flipped.
-            const completedFull = payments.find((p) => p.status === 'completed' && !isDelivery(p) && coversTotal(p));
+            const completedFull = payments.find((p) => p.status === 'completed' && !isPartial(p) && coversTotal(p));
             if (completedFull) {
                 return await markOrderPaid(
                     order,
@@ -131,15 +141,15 @@ const createReconciler = (deps) => {
                     'completed payment record'
                 );
             }
-            const completedDelivery = payments.find((p) => p.status === 'completed' && isDelivery(p) && coversDeliveryFee(p));
-            if (completedDelivery && !order.deliveryFeePaid) {
-                return await markDeliveryPaid(order, completedDelivery, 'completed delivery payment record');
+            const completedPartial = payments.find((p) => p.status === 'completed' && isPartial(p) && partialCovers(p) && !partialApplied(p));
+            if (completedPartial) {
+                return await markPartialPaid(order, completedPartial, `completed ${completedPartial.purpose} payment record`);
             }
 
             // Layer 2: payment still pending — ask Safaricom.
             const pending = payments.find((p) => p.status === 'pending' && p.checkoutRequestID
-                && (isDelivery(p)
-                    ? (!order.deliveryFeePaid && coversDeliveryFee(p))
+                && (isPartial(p)
+                    ? (!partialApplied(p) && partialCovers(p))
                     : coversTotal(p)));
             if (!pending) return order;
             const ageMs = deps.now() - new Date(pending.createdAt).getTime();
@@ -168,8 +178,8 @@ const createReconciler = (deps) => {
                 pending.status = 'completed';
                 pending.resultDesc = result.ResultDesc || pending.resultDesc;
                 await deps.Payment.save(pending);
-                if (pending.purpose === 'delivery') {
-                    return await markDeliveryPaid(order, pending, 'STK query ResultCode 0');
+                if (isPartial(pending)) {
+                    return await markPartialPaid(order, pending, 'STK query ResultCode 0');
                 }
                 return await markOrderPaid(order, new Date(deps.now()).toISOString(), 'STK query ResultCode 0');
             }
@@ -186,10 +196,11 @@ const createReconciler = (deps) => {
     };
 
     const reconcileOrders = async (orders) => {
-        // COD orders with the delivery fee already paid are legitimately
-        // unpaid until delivery; don't spend reconcile slots on them.
+        // COD orders with the 50% deposit (or legacy delivery fee) paid
+        // are legitimately unpaid until delivery; don't spend reconcile
+        // slots on them.
         const unpaid = (orders || []).filter((o) => o
-            && !(isCashOnDelivery(o.paymentMethod) && o.deliveryFeePaid && !o.isPaid)
+            && !(isCashOnDelivery(o.paymentMethod) && (depositCovered(o) || o.deliveryFeePaid) && !o.isPaid)
             && (!o.isPaid || !o.paidAt || !o.status || String(o.status).toLowerCase() === 'pending')).slice(0, MAX_RECONCILE_PER_REQUEST);
         for (const order of unpaid) {
             await reconcileOrder(order);

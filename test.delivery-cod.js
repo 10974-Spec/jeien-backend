@@ -1,8 +1,9 @@
 // Mock-only tests: no DB, no SMS, no live M-Pesa, no secrets.
 // Covers: CORS Idempotency-Key, Daraja IPv6 fallback, vendor delivery
 // fees (server-computed per distinct vendor, client shippingPrice
-// ignored), Cash on Delivery with upfront delivery-fee STK
-// (purpose='delivery' never marks the order paid), COD delivery marking
+// ignored), Cash on Delivery with 50% deposit STK now + 50% on delivery
+// (purpose='deposit' never marks the order paid; legacy purpose='delivery'
+// still honoured), 100% upfront for other methods, COD delivery marking
 // paid, order form vs invoice, keepAlive no-op without KEEPALIVE_URL.
 // Run: node test.delivery-cod.js
 const assert = require('node:assert');
@@ -101,6 +102,7 @@ const { createReconciler } = require('./src/utils/paymentReconciliation');
 const { createDarajaHttp, describeDarajaError, formatDarajaError } = require('./src/utils/darajaHttp');
 const {
     computeDeliveryFee, computeDeliveryQuote, parseDeliveryInput, parseDeliveryFee, isCashOnDelivery, MAX_DELIVERY_FEE,
+    codDepositAmount, amountDueNow, balanceDueOnDelivery, paymentPlanFor, applyPaymentToOrder,
     ensureDeliverySchema, DELIVERY_SCHEMA_SQL,
 } = require('./src/utils/delivery');
 const { startKeepAlive, resolveKeepAliveUrl } = require('./src/utils/keepAlive');
@@ -360,34 +362,42 @@ const loadModel = (rel) => {
     });
     assert.strictEqual(r.code, 201, JSON.stringify(r.body));
     assert.strictEqual(r.body.deliveryFee, 350);
+    assert.strictEqual(r.body.totalPrice, 1400, 'items 1050 + delivery 350; client total 1 ignored');
+    assert.strictEqual(r.body.paymentPlan, 'cod-50-50');
+    assert.strictEqual(r.body.depositPercent, 50);
+    assert.strictEqual(r.body.depositAmount, 700, '50% of server total');
+    assert.strictEqual(r.body.amountDueNow, 700);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 700, 'other 50% on delivery');
+    assert.strictEqual(r.body.depositPaid, false);
     codOrder = state.orders.get(r.body._id);
     console.log('PASS order create manual delivery: distance/volume fee, breakdown stored, invalid rejected');
 
-    // ---- STK push: COD charges only the delivery fee, purpose=delivery ----
+    // ---- STK push: COD charges the 50% deposit, purpose=deposit ----
     r = await call(payments.initiateStkPush, {
         user: { _id: 'buyer1', role: 'user' },
         body: { orderId: codOrder._id, phoneNumber: '0712345678', amount: 1 },
     });
     assert.strictEqual(r.code, 200, JSON.stringify(r.body));
-    assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 350, 'COD STK = delivery fee only');
-    assert.strictEqual(r.body.purpose, 'delivery');
-    assert.strictEqual(r.body.balanceDue, 1050);
+    assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 700, 'COD STK = 50% of 1400, client amount 1 ignored');
+    assert.strictEqual(r.body.purpose, 'deposit');
+    assert.strictEqual(r.body.depositAmount, 700);
+    assert.strictEqual(r.body.balanceDue, 700);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 700);
     const deliveryPayment = state.payments.at(-1);
-    assert.strictEqual(deliveryPayment.purpose, 'delivery');
-    assert.strictEqual(deliveryPayment.amount, 350);
-    console.log('PASS stkpush COD: amount = delivery fee, purpose=delivery');
+    assert.strictEqual(deliveryPayment.purpose, 'deposit');
+    assert.strictEqual(deliveryPayment.amount, 700);
+    console.log('PASS stkpush COD: amount = 50% deposit, purpose=deposit');
 
-    // COD with no delivery fee: clear 400, no STK sent.
+    // COD with no delivery fee still pays the 50% deposit of the total.
     seedOrder({ _id: 'cod-free-fee', totalPrice: 500, itemsPrice: 500, shippingPrice: 0, deliveryFee: 0 });
-    const callsBefore = state.axiosCalls.length;
     r = await call(payments.initiateStkPush, {
         user: { _id: 'buyer1', role: 'user' },
-        body: { orderId: 'cod-free-fee', phoneNumber: '0712345678' },
+        body: { orderId: 'cod-free-fee', phoneNumber: '0712345678', amount: 500, depositAmount: 1 },
     });
-    assert.strictEqual(r.code, 400);
-    assert.match(r.body.message, /No delivery fee to pay upfront/);
-    assert.strictEqual(state.axiosCalls.length, callsBefore, 'no STK for zero-fee COD');
-    console.log('PASS stkpush COD zero fee: 400, no STK');
+    assert.strictEqual(r.code, 200, JSON.stringify(r.body));
+    assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 250, 'zero-fee COD deposit = 50% of 500');
+    assert.strictEqual(r.body.purpose, 'deposit');
+    console.log('PASS stkpush COD zero fee: 50% deposit still charged');
 
     // Full M-Pesa: total, purpose=full.
     seedOrder({ _id: 'full1', paymentMethod: 'M-Pesa', totalPrice: 1100.5, itemsPrice: 1000.5, shippingPrice: 100, deliveryFee: 100 });
@@ -398,9 +408,13 @@ const loadModel = (rel) => {
     assert.strictEqual(r.code, 200, JSON.stringify(r.body));
     assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 1101, 'full STK = ceil(total)');
     assert.strictEqual(state.payments.at(-1).purpose, 'full');
-    console.log('PASS stkpush full: amount = total, purpose=full');
+    assert.strictEqual(r.body.paymentPlan, 'upfront-100');
+    assert.strictEqual(r.body.depositPercent, 100);
+    assert.strictEqual(r.body.amountDueNow, 1100.5, '100% upfront');
+    assert.strictEqual(r.body.balanceDueOnDelivery, 0);
+    console.log('PASS stkpush full: 100% upfront, purpose=full');
 
-    // ---- Callback: delivery payment does NOT mark order paid ----
+    // ---- Callback: deposit payment does NOT mark order paid ----
     const callback = (payment, amount, receipt = 'TKBDELIV1') => call(payments.mpesaCallback, {
         body: { Body: { stkCallback: {
             MerchantRequestID: payment.merchantRequestID,
@@ -413,75 +427,89 @@ const loadModel = (rel) => {
             ] },
         } } },
     });
-    r = await callback(deliveryPayment, 350);
+    r = await callback(deliveryPayment, 700);
     assert.strictEqual(r.code, 200);
     assert.strictEqual(deliveryPayment.status, 'completed');
-    assert.strictEqual(codOrder.isPaid, false, 'delivery payment must not mark order paid');
-    assert.strictEqual(codOrder.deliveryFeePaid, true);
-    assert.strictEqual(codOrder.amountPaid, 350);
-    assert.strictEqual(codOrder.balanceDue, 1050);
-    assert.strictEqual(codOrder.paymentStatus, 'DELIVERY_PAID');
+    assert.strictEqual(codOrder.isPaid, false, 'deposit payment must not mark order paid');
+    assert.strictEqual(codOrder.depositPaid, true);
+    assert.strictEqual(codOrder.amountPaid, 700);
+    assert.strictEqual(codOrder.balanceDue, 700, 'remaining 50% due on delivery');
+    assert.strictEqual(codOrder.paymentStatus, 'DEPOSIT_PAID');
     assert.strictEqual(codOrder.status, 'pending');
     // Duplicate callback: no double-count.
-    r = await callback(deliveryPayment, 350);
+    r = await callback(deliveryPayment, 700);
     assert.strictEqual(r.body.result, 'already_processed');
-    assert.strictEqual(codOrder.amountPaid, 350, 'duplicate callback does not double-count');
+    assert.strictEqual(codOrder.amountPaid, 700, 'duplicate callback does not double-count');
     assert.strictEqual(codOrder.isPaid, false);
-    // Payment status reflects DELIVERY_PAID + balance.
+    // Payment status reflects DEPOSIT_PAID + balance.
     r = await call(payments.getPaymentStatus, {
         user: { _id: 'buyer1', role: 'user' }, params: { orderId: codOrder._id },
     });
-    assert.strictEqual(r.body.paymentStatus, 'DELIVERY_PAID');
-    assert.strictEqual(r.body.balanceDue, 1050);
+    assert.strictEqual(r.body.paymentStatus, 'DEPOSIT_PAID');
+    assert.strictEqual(r.body.balanceDue, 700);
+    assert.strictEqual(r.body.depositAmount, 700);
+    assert.strictEqual(r.body.depositPaid, true);
+    assert.strictEqual(r.body.amountDueNow, 0);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 700);
     assert.strictEqual(r.body.deliveryFee, 350);
-    assert.strictEqual(r.body.latestPayment.purpose, 'delivery');
-    // Second upfront STK after fee paid: refused.
+    assert.strictEqual(r.body.latestPayment.purpose, 'deposit');
+    // Second deposit STK after deposit paid: refused.
     r = await call(payments.initiateStkPush, {
         user: { _id: 'buyer1', role: 'user' },
         body: { orderId: codOrder._id, phoneNumber: '0712345678' },
     });
     assert.strictEqual(r.code, 400);
-    assert.match(r.body.message, /already paid upfront/);
-    console.log('PASS callback delivery: DELIVERY_PAID, balance due, no double-count');
+    assert.match(r.body.message, /50% deposit already paid/);
+    console.log('PASS callback deposit: DEPOSIT_PAID, 50% balance due, no double-count');
 
-    // Amount mismatch on a delivery payment settles nothing.
+    // Amount mismatch on a deposit payment settles nothing.
     const mismatchOrder = seedOrder({ _id: 'cod-mismatch' });
-    const mismatchPayment = { _id: 'pay-mis', order: 'cod-mismatch', amount: 350, purpose: 'delivery', status: 'pending', checkoutRequestID: 'ws_MIS', merchantRequestID: 'm-mis', phoneNumber: '254712345678' };
+    const mismatchPayment = { _id: 'pay-mis', order: 'cod-mismatch', amount: 700, purpose: 'deposit', status: 'pending', checkoutRequestID: 'ws_MIS', merchantRequestID: 'm-mis', phoneNumber: '254712345678' };
     state.payments.push(mismatchPayment);
     r = await callback(mismatchPayment, 100);
     assert.strictEqual(r.body.result, 'amount_mismatch');
-    assert.strictEqual(mismatchOrder.deliveryFeePaid, false);
+    assert.ok(!mismatchOrder.depositPaid);
+    assert.strictEqual(mismatchOrder.amountPaid, 0);
     assert.strictEqual(mismatchOrder.isPaid, false);
-    console.log('PASS callback delivery amount mismatch: nothing settled');
+    console.log('PASS callback deposit amount mismatch: nothing settled');
 
-    // ---- Delivered: COD fee-paid marks paid; guards hold ----
+    // ---- Delivered: COD deposit-paid marks paid; guards hold ----
     r = await call(orders.updateOrderToDelivered, {
         user: { _id: 'adm', role: 'admin' }, params: { id: codOrder._id },
     });
     assert.strictEqual(r.code, 200, JSON.stringify(r.body));
     assert.strictEqual(codOrder.status, 'delivered');
-    assert.strictEqual(codOrder.isPaid, true, 'cash balance collected on delivery');
+    assert.strictEqual(codOrder.isPaid, true, 'remaining 50% collected on delivery');
     assert.strictEqual(codOrder.amountPaid, 1400);
     assert.strictEqual(codOrder.balanceDue, 0);
     assert.ok(codOrder.paidAt);
-    seedOrder({ _id: 'cod-unpaid-fee' }); // fee 350, not paid
-    r = await call(orders.updateOrderToDelivered, { user: { _id: 'adm', role: 'admin' }, params: { id: 'cod-unpaid-fee' } });
+    seedOrder({ _id: 'cod-unpaid-deposit' }); // 50% deposit 700, not paid
+    r = await call(orders.updateOrderToDelivered, { user: { _id: 'adm', role: 'admin' }, params: { id: 'cod-unpaid-deposit' } });
     assert.strictEqual(r.code, 400);
-    assert.match(r.body.message, /Delivery fee has not been paid upfront/);
+    assert.match(r.body.message, /50% deposit of KSh 700 has not been paid/);
+    // Zero delivery fee no longer waives the deposit.
     const codZero = seedOrder({ _id: 'cod-zero', totalPrice: 500, itemsPrice: 500, shippingPrice: 0, deliveryFee: 0 });
     r = await call(orders.updateOrderToDelivered, { user: { _id: 'adm', role: 'admin' }, params: { id: 'cod-zero' } });
-    assert.strictEqual(r.code, 200, 'COD with no fee can be delivered');
+    assert.strictEqual(r.code, 400, 'COD zero-fee still needs its 50% deposit');
+    codZero.amountPaid = 250; codZero.depositPaid = true;
+    r = await call(orders.updateOrderToDelivered, { user: { _id: 'adm', role: 'admin' }, params: { id: 'cod-zero' } });
+    assert.strictEqual(r.code, 200, 'COD deposit-paid can be delivered');
     assert.strictEqual(codZero.isPaid, true);
     assert.strictEqual(codZero.amountPaid, 500);
+    // Legacy order placed under delivery-fee-only COD: fee paid, deliverable.
+    const codLegacy = seedOrder({ _id: 'cod-legacy', amountPaid: 350, deliveryFeePaid: true });
+    r = await call(orders.updateOrderToDelivered, { user: { _id: 'adm', role: 'admin' }, params: { id: 'cod-legacy' } });
+    assert.strictEqual(r.code, 200, 'legacy delivery-fee-paid COD can be delivered');
+    assert.strictEqual(codLegacy.amountPaid, 1400);
     seedOrder({ _id: 'mpesa-unpaid', paymentMethod: 'M-Pesa' });
     r = await call(orders.updateOrderToDelivered, { user: { _id: 'adm', role: 'admin' }, params: { id: 'mpesa-unpaid' } });
     assert.strictEqual(r.code, 400, 'non-COD still requires payment');
-    console.log('PASS delivered: COD fee-paid/zero-fee marks paid, guards hold');
+    console.log('PASS delivered: COD deposit-paid/legacy marks paid, guards hold');
 
     // ---- Order form vs invoice ----
     seedOrder({
-        _id: 'ord-form', amountPaid: 350, deliveryFeePaid: true,
-        paymentStatus: 'DELIVERY_PAID', balanceDue: 1050,
+        _id: 'ord-form', amountPaid: 700, depositPaid: true,
+        paymentStatus: 'DEPOSIT_PAID', balanceDue: 700,
         guestPhone: '+254712345678',
         orderItems: [{ _id: 'i1', vendor: 'v1', name: 'Shoes', price: 500, quantity: 1, vendorName: 'Amina', vendorPhone: '0798765432' }],
     });
@@ -490,8 +518,11 @@ const loadModel = (rel) => {
     });
     assert.strictEqual(r.code, 200, JSON.stringify(r.body));
     assert.strictEqual(r.body.documentType, 'ORDER_FORM');
-    assert.strictEqual(r.body.amountPaidUpfront, 350);
-    assert.strictEqual(r.body.balanceDueOnDelivery, 1050);
+    assert.strictEqual(r.body.amountPaidUpfront, 700);
+    assert.strictEqual(r.body.depositAmount, 700);
+    assert.strictEqual(r.body.depositPaid, true);
+    assert.strictEqual(r.body.amountDueNow, 0);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 700, 'remaining 50%');
     assert.strictEqual(r.body.deliveryFee, 350);
     assert.strictEqual(r.body.deliveryAddress.town, 'Nairobi');
     assert.ok(r.body.sellerContact.length >= 1, 'order form carries seller contact');
@@ -502,24 +533,31 @@ const loadModel = (rel) => {
     assert.strictEqual(r.body.itemsPrice, 1050);
     assert.strictEqual(r.body.shippingPrice, 350);
     assert.strictEqual(r.body.deliveryFee, 350);
-    assert.strictEqual(r.body.amountPaid, 350);
-    assert.strictEqual(r.body.balanceDue, 1050);
-    assert.strictEqual(r.body.deliveryFeePaid, true);
-    assert.strictEqual(r.body.paymentStatus, 'DELIVERY_PAID');
+    assert.strictEqual(r.body.amountPaid, 700);
+    assert.strictEqual(r.body.balanceDue, 700);
+    assert.strictEqual(r.body.depositAmount, 700);
+    assert.strictEqual(r.body.depositPercent, 50);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 700);
+    assert.strictEqual(r.body.paymentStatus, 'DEPOSIT_PAID');
     const formOrder = state.orders.get('ord-form');
     const formLines = generateInvoice.documentLines(formOrder, 'order-form').join('\n');
     const invoiceLines = generateInvoice.documentLines(formOrder, 'invoice').join('\n');
     assert.match(formLines, /ORDER FORM/);
-    assert.match(formLines, /Delivery fee \(vendor\): KSh 350\.00/);
-    assert.match(formLines, /Amount paid upfront: KSh 350\.00/);
-    assert.match(formLines, /Balance due on delivery: KSh 1050\.00/);
+    assert.match(formLines, /Delivery fee: KSh 350\.00/);
+    assert.match(formLines, /50% deposit due now: KSh 700\.00/);
+    assert.match(formLines, /50% balance due on delivery: KSh 700\.00/);
+    assert.match(formLines, /Amount paid upfront: KSh 700\.00/);
+    assert.match(formLines, /Balance due on delivery: KSh 700\.00/);
+    assert.match(formLines, /Cash on Delivery: 50% deposit paid/);
     assert.match(formLines, /Deliver To:/);
     assert.match(invoiceLines, /^Invoice$/m);
     assert.match(invoiceLines, /Subtotal: KSh 1050\.00/);
-    assert.match(invoiceLines, /Delivery fee \(vendor\): KSh 350\.00/);
+    assert.match(invoiceLines, /Delivery fee: KSh 350\.00/);
     assert.match(invoiceLines, /Total: KSh 1400\.00/);
-    assert.match(invoiceLines, /Amount paid: KSh 350\.00/);
-    assert.match(invoiceLines, /Balance Due: KSh 1050\.00/);
+    assert.match(invoiceLines, /50% deposit due now: KSh 700\.00/);
+    assert.match(invoiceLines, /Amount paid: KSh 700\.00/);
+    assert.match(invoiceLines, /Balance Due: KSh 700\.00/);
+    assert.match(invoiceLines, /Payment Status: DEPOSIT_PAID/);
     assert.ok(!/FREE/i.test(formLines + invoiceLines), 'never FREE delivery wording');
     assert.ok(!invoiceLines.includes('ORDER FORM'), 'invoice is not the order form');
     // Order-form PDF renders.
@@ -531,7 +569,7 @@ const loadModel = (rel) => {
     assert.strictEqual(Buffer.concat(chunks).subarray(0, 4).toString(), '%PDF');
     console.log('PASS order form vs invoice: JSON + PDF wording distinct, no FREE');
 
-    // ---- Reconciliation: delivery payments never mark order PAID ----
+    // ---- Reconciliation: deposit payments never mark order PAID ----
     const NOW = new Date('2026-12-16T10:00:00Z').getTime();
     const makeDeps = (payList, queryResult) => ({
         Payment: { findByOrder: async () => payList, save: async (p) => p },
@@ -541,31 +579,72 @@ const loadModel = (rel) => {
     });
     {
         const order = seedOrder({ _id: 'rec1' });
-        const pay = { _id: 'rp1', order: 'rec1', status: 'completed', purpose: 'delivery', amount: 350, checkoutRequestID: 'ws_R1', createdAt: new Date(NOW - 600000).toISOString(), transactionDate: new Date(NOW - 540000).toISOString() };
+        const pay = { _id: 'rp1', order: 'rec1', status: 'completed', purpose: 'deposit', amount: 700, checkoutRequestID: 'ws_R1', createdAt: new Date(NOW - 600000).toISOString(), transactionDate: new Date(NOW - 540000).toISOString() };
         await createReconciler(makeDeps([pay], { ResultCode: '0' })).reconcileOrder(order);
-        assert.strictEqual(order.isPaid, false, 'completed delivery payment != order paid');
-        assert.strictEqual(order.deliveryFeePaid, true);
-        assert.strictEqual(order.amountPaid, 350);
-        assert.strictEqual(order.balanceDue, 1050);
-        assert.strictEqual(order.paymentStatus, 'DELIVERY_PAID');
+        assert.strictEqual(order.isPaid, false, 'completed deposit payment != order paid');
+        assert.strictEqual(order.depositPaid, true);
+        assert.strictEqual(order.amountPaid, 700);
+        assert.strictEqual(order.balanceDue, 700);
+        assert.strictEqual(order.paymentStatus, 'DEPOSIT_PAID');
     }
     {
         const order = seedOrder({ _id: 'rec2' });
-        const pay = { _id: 'rp2', order: 'rec2', status: 'pending', purpose: 'delivery', amount: 350, checkoutRequestID: 'ws_R2', createdAt: new Date(NOW - 600000).toISOString() };
+        const pay = { _id: 'rp2', order: 'rec2', status: 'pending', purpose: 'deposit', amount: 700, checkoutRequestID: 'ws_R2', createdAt: new Date(NOW - 600000).toISOString() };
         await createReconciler(makeDeps([pay], { ResultCode: '0', ResultDesc: 'ok' })).reconcileOrder(order);
         assert.strictEqual(pay.status, 'completed');
-        assert.strictEqual(order.isPaid, false, 'STK-query delivery success != order paid');
-        assert.strictEqual(order.deliveryFeePaid, true);
-        assert.strictEqual(order.paymentStatus, 'DELIVERY_PAID');
+        assert.strictEqual(order.isPaid, false, 'STK-query deposit success != order paid');
+        assert.strictEqual(order.depositPaid, true);
+        assert.strictEqual(order.paymentStatus, 'DEPOSIT_PAID');
     }
     {
         const order = seedOrder({ _id: 'rec3' });
-        const pay = { _id: 'rp3', order: 'rec3', status: 'completed', purpose: 'delivery', amount: 100, checkoutRequestID: 'ws_R3', createdAt: new Date(NOW - 600000).toISOString() };
+        const pay = { _id: 'rp3', order: 'rec3', status: 'completed', purpose: 'deposit', amount: 100, checkoutRequestID: 'ws_R3', createdAt: new Date(NOW - 600000).toISOString() };
         await createReconciler(makeDeps([pay], { ResultCode: '0' })).reconcileOrder(order);
-        assert.strictEqual(order.deliveryFeePaid, false, 'underpaid delivery fee does not reconcile');
+        assert.ok(!order.depositPaid, 'underpaid deposit does not reconcile');
+        assert.strictEqual(order.amountPaid, 0);
         assert.strictEqual(order.isPaid, false);
     }
-    console.log('PASS reconciliation: delivery purpose marks fee paid only');
+    {
+        // Legacy delivery-fee payment still reconciles as DELIVERY_PAID
+        // and counts toward the deposit (top-up due = 700 - 350).
+        const order = seedOrder({ _id: 'rec4' });
+        const pay = { _id: 'rp4', order: 'rec4', status: 'completed', purpose: 'delivery', amount: 350, checkoutRequestID: 'ws_R4', createdAt: new Date(NOW - 600000).toISOString(), transactionDate: new Date(NOW - 540000).toISOString() };
+        await createReconciler(makeDeps([pay], { ResultCode: '0' })).reconcileOrder(order);
+        assert.strictEqual(order.isPaid, false);
+        assert.strictEqual(order.deliveryFeePaid, true);
+        assert.strictEqual(order.paymentStatus, 'DELIVERY_PAID');
+        assert.strictEqual(amountDueNow(order), 350, 'legacy fee counts toward 50% deposit');
+    }
+    console.log('PASS reconciliation: deposit marks DEPOSIT_PAID only, legacy delivery honoured');
+
+    // ---- COD 50/50 arithmetic: odd totals, legacy top-up, schema ----
+    assert.strictEqual(codDepositAmount(1400), 700);
+    assert.strictEqual(codDepositAmount(999), 499.5);
+    assert.strictEqual(codDepositAmount(1100.51), 550.26, 'exact half, round2');
+    assert.strictEqual(balanceDueOnDelivery({ paymentMethod: 'Cash on Delivery', totalPrice: 1100.51, amountPaid: 0 }), 550.25);
+    assert.strictEqual(amountDueNow({ paymentMethod: 'M-Pesa', totalPrice: 1100.51, amountPaid: 0 }), 1100.51, 'upfront = 100%');
+    assert.strictEqual(paymentPlanFor({ paymentMethod: 'M-Pesa', totalPrice: 500, amountPaid: 0 }).paymentPlan, 'upfront-100');
+    assert.ok(DELIVERY_SCHEMA_SQL.some((x) => /orders ADD COLUMN IF NOT EXISTS deposit_paid/.test(x)));
+    assert.ok(DELIVERY_SCHEMA_SQL.some((x) => /orders ADD COLUMN IF NOT EXISTS deposit_amount/.test(x)));
+    // Legacy fee paid (350 of 1400): next STK charges only the top-up to
+    // the 50% deposit (700 - 350), purpose=deposit.
+    seedOrder({ _id: 'cod-topup', amountPaid: 350, deliveryFeePaid: true, paymentStatus: 'DELIVERY_PAID' });
+    r = await call(payments.initiateStkPush, {
+        user: { _id: 'buyer1', role: 'user' },
+        body: { orderId: 'cod-topup', phoneNumber: '0712345678', amount: 1400 },
+    });
+    assert.strictEqual(r.code, 200, JSON.stringify(r.body));
+    assert.strictEqual(state.axiosCalls.at(-1).data.Amount, 350, 'top-up to 50% deposit only');
+    assert.strictEqual(r.body.purpose, 'deposit');
+    assert.strictEqual(r.body.amountDueNow, 350);
+    assert.strictEqual(r.body.balanceDueOnDelivery, 700);
+    const topupOrder = state.orders.get('cod-topup');
+    applyPaymentToOrder(topupOrder, state.payments.at(-1), 350);
+    assert.strictEqual(topupOrder.amountPaid, 700);
+    assert.strictEqual(topupOrder.depositPaid, true);
+    assert.strictEqual(topupOrder.paymentStatus, 'DEPOSIT_PAID');
+    assert.strictEqual(topupOrder.balanceDue, 700);
+    console.log('PASS COD 50/50 arithmetic: odd totals, legacy top-up, deposit schema');
 
     // ---- Vendor sets own delivery fee via profile update ----
     reset();
@@ -604,13 +683,26 @@ const loadModel = (rel) => {
     assert.strictEqual(row.amountPaid, 350);
     assert.strictEqual(row.balanceDue, 1050);
     assert.strictEqual(row.deliveryFeePaid, true);
-    assert.strictEqual(row.paymentStatus, 'DELIVERY_PAID');
+    assert.strictEqual(row.paymentStatus, 'DELIVERY_PAID', 'legacy fee-only row');
+    assert.strictEqual(row.depositAmount, 700);
+    assert.strictEqual(row.amountDueNow, 350, 'deposit top-up still due');
+    assert.strictEqual(row.balanceDueOnDelivery, 700);
+    row = rowToOrder({
+        id: '2b', is_paid: false, status: 'pending', total_price: '1400',
+        items_price: '1050', shipping_price: '350',
+        amount_paid: '700', deposit_paid: true, payment_method: 'Cash on Delivery',
+    });
+    assert.strictEqual(row.depositPaid, true);
+    assert.strictEqual(row.amountDueNow, 0);
+    assert.strictEqual(row.balanceDueOnDelivery, 700);
+    assert.strictEqual(row.paymentStatus, 'DEPOSIT_PAID');
     row = rowToOrder({ id: '3', is_paid: true, status: 'paid', total_price: '1100', amount_paid: null });
     assert.strictEqual(row.amountPaid, 1100, 'old paid row amountPaid = total');
     assert.strictEqual(row.balanceDue, 0);
     assert.strictEqual(row.paymentStatus, 'PAID');
     const { rowToPayment } = loadModel('src/models/Payment.js');
     assert.strictEqual(rowToPayment({ id: 'p', amount: '350', purpose: 'delivery' }).purpose, 'delivery');
+    assert.strictEqual(rowToPayment({ id: 'p', amount: '700', purpose: 'deposit' }).purpose, 'deposit');
     assert.strictEqual(rowToPayment({ id: 'p', amount: '350' }).purpose, 'full', 'old payments default full');
     const { rowToUser } = loadModel('src/models/User.js');
     assert.strictEqual(rowToUser({ id: 'u', delivery_fee: '250.00' }).deliveryFee, 250);
