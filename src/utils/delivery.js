@@ -363,6 +363,14 @@ const paymentPlanFor = (order) => {
         amountDueNow: amountDueNow(order),
         upfrontAmount: cod ? deposit : total,
         balanceDueOnDelivery: balanceDueOnDelivery(order),
+        // Both buyer payment agreements, server-computed from the same
+        // total so checkout/invoice/order-form show identical figures:
+        // upfront 100% now (nothing on delivery), or COD 50% deposit
+        // now + 50% balance on delivery. Delivery fee is inside total.
+        paymentOptions: [
+            { plan: 'upfront-100', label: 'UPFRONT — pay 100% now', amountDueNow: total, balanceDueOnDelivery: 0, total },
+            { plan: 'cod-50-50', label: 'CASH ON DELIVERY — 50% deposit now, 50% on delivery', amountDueNow: codDepositAmount(order), balanceDueOnDelivery: round2(Math.max(0, total - codDepositAmount(order))), total },
+        ],
     };
 };
 

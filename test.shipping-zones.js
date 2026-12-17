@@ -439,9 +439,10 @@ const loadModel = (rel) => {
     assert.match(lines, /Shipping zone: Nairobi CBD \(Nairobi CBD\)/);
     assert.match(lines, /beyond Nairobi CBD: 4 km/);
     assert.match(lines, /Product weight: 3 kg/);
-    assert.match(lines, /Delivery adjustment: KSh 50\.00 \(gate fee\)/);
+    assert.match(lines, /Delivery adjustment note: gate fee \(included in delivery fee\)/);
+    assert.strictEqual((lines.match(/KSh 330\.00/g) || []).length, 1, 'delivery fee money line once');
     assert.match(lines, /Delivery fee: KSh 330\.00/);
-    console.log('PASS invoice/order-form: zone, beyond-CBD, weight, adjustment shown');
+    console.log('PASS invoice/order-form: zone, beyond-CBD, weight, adjustment note, fee once');
 
     // ---- Checkout: per-vendor selections, wrong/inactive/unknown ----
     reset();
