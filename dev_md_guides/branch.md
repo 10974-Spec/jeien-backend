@@ -5,3 +5,4 @@
 - Branch muse-jeien-fixes-20261216 (from origin/main 86263d3): CORS Idempotency-Key, Daraja IPv6 fallback, vendor delivery fees + COD upfront delivery payment, order form, keepAlive no-op. Mock test test.delivery-cod.js. Not deployed from this branch yet.
 ## 2026-12-16 shipping zones + Nairobi CBD minimum
 - Branch muse-jeien-shipping-zones-20261216 (from origin/main): Dukani-like zones (platform vendor_id NULL + vendor zones), vendor/public/admin CRUD, checkout selection, KSh 200 CBD base/minimum per order (first 5 kg), beyond-CBD km, excess weight, manual adjustment. Mock test test.shipping-zones.js; delivery/guest/audit totals updated to the minimum. Not merged/deployed from this branch yet.
+- 2026-12-17: `muse-jeien-delivery-wording-20261217` from origin/main — PDF delivery fee label without (vendor).

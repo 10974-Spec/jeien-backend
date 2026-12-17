@@ -117,7 +117,7 @@ const documentLines = (order = {}, kind = 'invoice') => {
         lines.push(`Delivery adjustment: ${kes(adjustmentKsh)}${order.deliveryAdjustmentNote ? ` (${order.deliveryAdjustmentNote})` : ''}`);
     }
     lines.push(
-        `Delivery fee (vendor): ${kes(money.deliveryFee)}`,
+        `Delivery fee: ${kes(money.deliveryFee)}`,
         `Total: ${kes(money.totalPrice)}`,
         `${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`,
         `${isForm ? 'Balance due on delivery' : 'Balance Due'}: ${kes(money.balanceDue)}`,
