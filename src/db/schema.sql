@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS orders (
     amount_paid NUMERIC(12,2) DEFAULT 0,
     delivery_fee_paid BOOLEAN DEFAULT false,
     delivery_paid_at TIMESTAMPTZ,
+    -- COD 50/50: deposit_amount = 50% of total_price (server-recomputed)
+    deposit_amount NUMERIC(12,2),
+    deposit_paid BOOLEAN DEFAULT false,
+    deposit_paid_at TIMESTAMPTZ,
     -- km beyond Nairobi CBD (KSh 200 CBD base/minimum covers CBD + first 5 kg)
     delivery_distance_km NUMERIC(12,2) DEFAULT 0,
     delivery_volume_litres NUMERIC(12,3) DEFAULT 0,
@@ -136,7 +140,8 @@ CREATE TABLE IF NOT EXISTS payments (
     merchant_request_id VARCHAR(255) NOT NULL,
     mpesa_receipt_number VARCHAR(100),
     status VARCHAR(20) DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed', 'cancelled')),
-    -- 'full' settles the order; 'delivery' = COD upfront delivery-fee payment
+    -- 'full' = 100% upfront, settles the order; 'deposit' = COD 50% upfront;
+    -- 'delivery' = legacy COD delivery-fee-only payment
     purpose VARCHAR(20) DEFAULT 'full',
     result_desc TEXT,
     transaction_date TIMESTAMPTZ,

@@ -7,7 +7,7 @@ const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliat
 const sendSMS = require('../utils/sms');
 const generateInvoice = require('../utils/pdf');
 const { generateOrderForm, orderMoney } = generateInvoice;
-const { computeDeliveryQuote, parseDeliveryInput, MAX_DELIVERY_FEE, isCashOnDelivery, orderDeliveryFee } = require('../utils/delivery');
+const { computeDeliveryQuote, parseDeliveryInput, MAX_DELIVERY_FEE, isCashOnDelivery, codDepositAmount, depositCovered, paymentPlanFor, paymentStatusFor } = require('../utils/delivery');
 const { normalizePhone } = require('../utils/vendorOtp');
 const {
     parseGuestCheckout, normalizeShippingAddress, optionalEmail,
@@ -304,6 +304,10 @@ const addOrderItems = async (req, res) => {
             discount: round2(discount),
             amountPaid: 0,
             deliveryFeePaid: false,
+            // COD: 50% deposit of the server-computed total due now,
+            // remaining 50% on delivery. Upfront methods: 100% now.
+            depositAmount: isCashOnDelivery(paymentMethod) ? codDepositAmount(totalPrice) : 0,
+            depositPaid: false,
             deliveryDistanceKm: deliveryQuote.distanceKm,
             deliveryDistanceBeyondCbdKm: deliveryQuote.distanceBeyondCbdKm,
             deliveryVolumeLitres: deliveryQuote.volumeLitres,
@@ -324,9 +328,13 @@ const addOrderItems = async (req, res) => {
         });
 
         const buyerSmsPhone = isGuest ? guest.phone : accountPhone;
+        const plan = paymentPlanFor(createdOrder);
         await notifyBuyerSms(buyerSmsPhone,
             `Jeien: order ${orderRef(createdOrder)} received, total KSh ${totalPrice}. `
-            + `Track it with your phone number + order ID ${createdOrder._id}, and contact the seller manually to confirm.`);
+            + (plan.isCod
+                ? `Pay the 50% deposit of KSh ${plan.depositAmount} now via M-Pesa; pay the remaining 50% (KSh ${plan.balanceDueOnDelivery}) on delivery. `
+                : `Pay the full amount of KSh ${totalPrice} upfront via M-Pesa. `)
+            + `Track it with your phone number + order ID ${createdOrder._id}.`);
 
         const body = await withManualContact(publicOrder(createdOrder), createdOrder, sellerContacts);
         if (isGuest) {
@@ -385,8 +393,8 @@ const trackGuestOrder = async (req, res) => {
 //          GET /api/orders/:id/order-form?phone=...|guestToken=...
 // @access  Owner/admin/vendor, or guest buyer by phone/token. No email needed.
 // The order form is a separate document from the invoice: it confirms
-// what was ordered, where it goes, the vendor delivery fee, what was
-// paid upfront, and the balance due on delivery (COD).
+// what was ordered, where it goes, the delivery fee, what was
+// 50% deposit paid upfront, and the remaining 50% due on delivery (COD).
 const getOrderDocument = (kind) => async (req, res) => {
     try {
         const order = await Order.findById(req.params.id).catch(() => null);
@@ -414,6 +422,16 @@ const getOrderDocument = (kind) => async (req, res) => {
                 amountPaid: money.amountPaid,
                 balanceDue: money.balanceDue,
                 deliveryFeePaid: money.deliveryFeePaid,
+                isCod: money.isCod,
+                paymentPlan: money.paymentPlan,
+                depositPercent: money.depositPercent,
+                depositAmount: money.depositAmount,
+                codDepositAmount: money.codDepositAmount,
+                depositPaid: money.depositPaid,
+                depositPaidAt: money.depositPaidAt,
+                amountDueNow: money.amountDueNow,
+                upfrontAmount: money.upfrontAmount,
+                balanceDueOnDelivery: money.balanceDueOnDelivery,
                 deliveryDistanceKm: view.deliveryDistanceKm || 0,
                 deliveryDistanceBeyondCbdKm: view.deliveryDistanceBeyondCbdKm
                     ?? view.deliveryDistanceKm ?? 0,
@@ -434,7 +452,7 @@ const getOrderDocument = (kind) => async (req, res) => {
                 isPaid: Boolean(view.isPaid),
                 paidAt: view.paidAt || null,
                 status: view.status,
-                paymentStatus: view.paymentStatus || (view.isPaid ? 'PAID' : (money.deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING')),
+                paymentStatus: paymentStatusFor(view),
                 createdAt: view.createdAt,
                 sellerContact: view.sellerContact,
                 supportContact: view.supportContact,
@@ -447,7 +465,7 @@ const getOrderDocument = (kind) => async (req, res) => {
                     documentType: 'ORDER_FORM',
                     orderFormNumber: view._id,
                     amountPaidUpfront: money.amountPaid,
-                    balanceDueOnDelivery: money.balanceDue,
+                    depositDueNow: money.amountDueNow,
                     ...common,
                 });
             }
@@ -478,6 +496,8 @@ const updateOrderToPaid = async (req, res) => {
             order.amountPaid = Number(order.totalPrice || 0);
             order.deliveryFeePaid = true;
             order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.depositPaid = true;
+            order.depositPaidAt = order.depositPaidAt || order.paidAt;
             order.balanceDue = 0;
             order.paymentResult = {
                 id: req.body.id,
@@ -502,14 +522,18 @@ const updateOrderToDelivered = async (req, res) => {
 
     if (order) {
         const cod = isCashOnDelivery(order.paymentMethod);
-        const deliveryFee = orderDeliveryFee(order);
         if (!order.isPaid) {
-            // COD orders may be delivered once the delivery fee was paid
-            // upfront (or there is no fee); the cash balance is collected
-            // at the door. Non-COD orders still require full payment.
+            // COD orders may be delivered once the 50% deposit was paid
+            // (legacy orders: once their delivery fee was paid under the
+            // old rule); the remaining balance is collected at the door.
+            // Non-COD orders still require 100% upfront payment.
             if (!cod) return res.status(400).json({ message: 'Order has not been paid' });
-            if (deliveryFee > 0 && !order.deliveryFeePaid) {
-                return res.status(400).json({ message: 'Delivery fee has not been paid upfront for this Cash on Delivery order' });
+            if (!depositCovered(order) && !order.deliveryFeePaid) {
+                const plan = paymentPlanFor(order);
+                return res.status(400).json({
+                    message: `50% deposit of KSh ${plan.amountDueNow} has not been paid for this Cash on Delivery order`,
+                    ...plan,
+                });
             }
         }
         if (['completed', 'cancelled', 'Cancelled'].includes(order.status)) {
@@ -523,6 +547,8 @@ const updateOrderToDelivered = async (req, res) => {
             order.amountPaid = Number(order.totalPrice || 0);
             order.deliveryFeePaid = true;
             order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.depositPaid = true;
+            order.depositPaidAt = order.depositPaidAt || order.paidAt;
             order.balanceDue = 0;
             order.paymentStatus = 'PAID';
             order.invoiceStatus = 'PAID';

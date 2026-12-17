@@ -22,3 +22,6 @@
 - GET /api/vendors/shipping-zones?vendorIds=a,b -> {zones, platformZones, vendorZones/byVendor, vendorIds} active only. Vendor: GET/POST /api/vendors/me/shipping-zones {name, areas|regions, baseRate|rate|fee 0..100000, freeAbove?, isActive?}, PUT/PATCH/DELETE /:id (own only). Admin: /api/admin/shipping-zones CRUD + {vendorId|null} owner.
 - POST /api/orders += shippingZoneSelections [{vendorId, zoneId}] | shippingZoneId, deliveryDistanceBeyondCbdKm, deliveryWeightKg?, deliveryAdjustmentKsh? (>=0), deliveryAdjustmentNote?. Response/order/invoice += shippingZoneId/Name/Areas/Regions, shippingZone, shippingZoneSelections, deliveryDistanceBeyondCbdKm, deliveryWeightKg, deliveryAdjustmentKsh/Note, deliveryMinimumFee/Adjustment. Minimum delivery fee KSh 200/order.
 - Products += weightKg (create/update/quick/admin), exposed on product payloads.
+## 2026-12-17 COD 50% deposit
+- POST /api/payments/stkpush: Cash on Delivery charges 50% deposit of total now (purpose 'deposit', balanceDueOnDelivery = other 50%); other methods charge 100% upfront (purpose 'full'). Deposit already paid -> 400.
+- Order/invoice/order-form/payment-status += paymentPlan, depositPercent, depositAmount, depositPaid, amountDueNow, upfrontAmount, balanceDueOnDelivery; paymentStatus DEPOSIT_PAID after deposit.

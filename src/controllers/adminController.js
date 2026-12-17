@@ -182,15 +182,19 @@ const updateOrderStatus = async (req, res) => {
             order.amountPaid = Number(order.totalPrice || 0);
             order.deliveryFeePaid = true;
             order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.depositPaid = true;
+            order.depositPaidAt = order.depositPaidAt || order.paidAt;
             order.balanceDue = 0;
         }
-        // COD delivered via admin status: cash balance collected, same
+        // COD delivered via admin status: remaining 50% collected, same
         // settle as PUT /orders/:id/deliver (admin override, no block).
         if (status === 'delivered' && !order.isPaid && isCashOnDelivery(order.paymentMethod)) {
             order.isPaid = true; order.paidAt = new Date().toISOString();
             order.amountPaid = Number(order.totalPrice || 0);
             order.deliveryFeePaid = true;
             order.deliveryPaidAt = order.deliveryPaidAt || order.paidAt;
+            order.depositPaid = true;
+            order.depositPaidAt = order.depositPaidAt || order.paidAt;
             order.balanceDue = 0;
             order.paymentStatus = 'PAID';
             order.invoiceStatus = 'PAID';

@@ -1,7 +1,7 @@
 const { pool } = require('../config/db');
 const { ensureGuestSchema } = require('../utils/guestCheckout');
 const { ensureAgreementSchema } = require('../utils/agreements');
-const { ensureDeliverySchema, round2 } = require('../utils/delivery');
+const { ensureDeliverySchema, round2, isCashOnDelivery, codDepositAmount, depositCovered, paymentPlanFor, paymentStatusFor } = require('../utils/delivery');
 const { ensureShippingZoneSchema, orderShippingZone, selectionsFromBreakdown } = require('../utils/shippingZones');
 
 const rowToOrder = (row) => {
@@ -18,7 +18,14 @@ const rowToOrder = (row) => {
     if (!Number.isFinite(amountPaid) || amountPaid < 0) amountPaid = 0;
     if (isPaid && totalPrice > amountPaid) amountPaid = totalPrice;
     const deliveryFeePaid = Boolean(row.delivery_fee_paid) || isPaid;
-    const paymentStatus = isPaid ? 'PAID' : (deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING');
+    const cod = isCashOnDelivery(row.payment_method);
+    const depositAmount = cod ? codDepositAmount(totalPrice) : 0;
+    const depositPaid = isPaid || Boolean(row.deposit_paid)
+        || (cod && depositAmount > 0 && amountPaid + 0.01 >= depositAmount);
+    const paymentStatus = paymentStatusFor({
+        isPaid, paymentMethod: row.payment_method, totalPrice,
+        amountPaid, deliveryFeePaid, depositPaid,
+    });
     return {
         _id: row.id, id: row.id,
         user: row.user_id,
@@ -36,6 +43,11 @@ const rowToOrder = (row) => {
         balanceDue: isPaid ? 0 : round2(Math.max(0, totalPrice - amountPaid)),
         deliveryFeePaid,
         deliveryPaidAt: row.delivery_paid_at || null,
+        // COD 50/50 plan, recomputed from the stored total every read.
+        ...paymentPlanFor({
+            paymentMethod: row.payment_method, totalPrice, amountPaid,
+            isPaid, depositPaid, depositPaidAt: row.deposit_paid_at || null,
+        }),
         // delivery_distance_km stores km beyond Nairobi CBD.
         deliveryDistanceKm: parseFloat(row.delivery_distance_km || 0),
         deliveryDistanceBeyondCbdKm: parseFloat(row.delivery_distance_km || 0),
@@ -192,10 +204,11 @@ const Order = {
                      buyer_agreement_version, buyer_agreement_accepted_at,
                      items_price, shipping_price, tax_price, discount, amount_paid,
                      delivery_fee_paid, delivery_paid_at,
+                     deposit_amount, deposit_paid, deposit_paid_at,
                      delivery_distance_km, delivery_volume_litres, delivery_breakdown,
                      shipping_zone_id, shipping_zone_name, shipping_zone_areas,
                      delivery_weight_kg, delivery_adjustment_ksh, delivery_adjustment_note)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28) RETURNING *`,
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31) RETURNING *`,
                 [
                     data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
@@ -209,6 +222,9 @@ const Order = {
                     data.taxPrice || 0, data.discount || 0,
                     data.amountPaid || 0,
                     Boolean(data.deliveryFeePaid), data.deliveryPaidAt || null,
+                    isCashOnDelivery(data.paymentMethod)
+                        ? codDepositAmount(data.totalPrice) : null,
+                    Boolean(data.depositPaid), data.depositPaidAt || null,
                     data.deliveryDistanceKm || 0, data.deliveryVolumeLitres || 0,
                     JSON.stringify(data.deliveryBreakdown || []),
                     data.shippingZoneId || null,
@@ -249,8 +265,9 @@ const Order = {
              shipping_zone_id=$17, shipping_zone_name=$18, shipping_zone_areas=$19,
              delivery_weight_kg=$20, delivery_adjustment_ksh=$21,
              delivery_adjustment_note=$22,
+             deposit_amount=$23, deposit_paid=$24, deposit_paid_at=$25,
              updated_at=NOW()
-             WHERE id=$23 RETURNING *`,
+             WHERE id=$26 RETURNING *`,
             [
                 order.paymentMethod, JSON.stringify(order.paymentResult || {}),
                 order.totalPrice, order.isPaid || false, order.paidAt || null,
@@ -267,6 +284,10 @@ const Order = {
                 order.deliveryWeightKg || 0,
                 order.deliveryAdjustmentKsh || 0,
                 order.deliveryAdjustmentNote || null,
+                isCashOnDelivery(order.paymentMethod)
+                    ? codDepositAmount(order.totalPrice) : null,
+                Boolean(order.isPaid || (isCashOnDelivery(order.paymentMethod) && depositCovered(order))),
+                order.depositPaidAt || null,
                 order._id,
             ]
         );

@@ -7,10 +7,15 @@
 // weight/volume are added on top). The minimum is per ORDER, not per
 // vendor. The client-sent shippingPrice is never trusted for the fee.
 //
-// Cash on Delivery ('Cash on Delivery'): the buyer pays ONLY the delivery
-// fee upfront via M-Pesa STK (payments.purpose='delivery'); the balance is
-// collected in cash when the order is delivered. A delivery payment must
-// never mark the whole order paid unless it actually covers the total.
+// Cash on Delivery ('Cash on Delivery'): the buyer pays a 50% deposit of
+// the server-computed total (items - discount + delivery fee + tax)
+// upfront via M-Pesa STK (payments.purpose='deposit'); the remaining 50%
+// is collected when the order is delivered. Every other method pays 100%
+// upfront (purpose='full'). A deposit payment must never mark the whole
+// order paid unless it actually covers the total. Legacy purpose='delivery'
+// payments (the old delivery-fee-only COD rule) still count as partial
+// credit toward the deposit, and a legacy order whose delivery fee was
+// already paid may still be delivered under the terms it was placed on.
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 
 const MAX_DELIVERY_FEE = 100000;
@@ -298,30 +303,114 @@ const orderBalanceDue = (order) => {
     return round2(Math.max(0, Number(order?.totalPrice || 0) - orderAmountPaid(order)));
 };
 
-const paymentStatusFor = (order) => (order?.isPaid ? 'PAID'
-    : (order?.deliveryFeePaid ? 'DELIVERY_PAID' : 'PENDING'));
+// COD deposit: exactly 50% of the server-computed order total. The
+// deposit is always recomputed from totalPrice here — a client-sent
+// deposit/amount is never trusted. depositAmount is the exact half
+// (round2); the STK charge rounds up to whole KSh like every STK push,
+// so amountPaid may exceed the exact half by under KSh 1 and the balance
+// due on delivery shrinks by the same amount.
+const COD_DEPOSIT_PERCENT = 50;
+const codDepositAmount = (orderOrTotal) => {
+    const total = Number(
+        orderOrTotal && typeof orderOrTotal === 'object'
+            ? orderOrTotal.totalPrice : orderOrTotal) || 0;
+    return total > 0 ? round2(total * COD_DEPOSIT_PERCENT / 100) : 0;
+};
+// Has the 50% deposit been covered? True when the deposit flag is set, the
+// order is fully paid, or amountPaid already reaches the exact half (e.g.
+// a legacy delivery-fee payment that happened to cover half the total).
+const depositCovered = (order) => {
+    if (!order) return false;
+    if (order.isPaid || order.depositPaid) return true;
+    const deposit = codDepositAmount(order);
+    return deposit > 0 && orderAmountPaid(order) + 0.01 >= deposit;
+};
+// What the buyer must pay NOW, server-recomputed: COD = the unpaid part
+// of the 50% deposit (legacy partial payments count toward it); every
+// other method = 100% of the remaining balance upfront.
+const amountDueNow = (order) => {
+    if (!order || order.isPaid) return 0;
+    if (isCashOnDelivery(order.paymentMethod)) {
+        return round2(Math.max(0, codDepositAmount(order) - orderAmountPaid(order)));
+    }
+    return orderBalanceDue(order);
+};
+// What stays due when the order is delivered: COD = the other 50% (less
+// any STK round-up already paid); upfront methods = nothing once the
+// 100% charge lands, so this is 0 before payment too — balanceDue is
+// the figure for those.
+const balanceDueOnDelivery = (order) => {
+    if (!order || order.isPaid) return 0;
+    if (!isCashOnDelivery(order.paymentMethod)) return 0;
+    const deposit = codDepositAmount(order);
+    const paidTowardDeposit = Math.min(orderAmountPaid(order), deposit);
+    return round2(Math.max(0, Number(order.totalPrice || 0) - deposit
+        - Math.max(0, orderAmountPaid(order) - paidTowardDeposit)));
+};
+// Payment-plan block shared by order/invoice/payment responses.
+const paymentPlanFor = (order) => {
+    const cod = isCashOnDelivery(order?.paymentMethod);
+    const total = round2(Number(order?.totalPrice || 0));
+    const deposit = cod ? codDepositAmount(order) : 0;
+    return {
+        isCod: cod,
+        paymentPlan: cod ? 'cod-50-50' : 'upfront-100',
+        depositPercent: cod ? COD_DEPOSIT_PERCENT : 100,
+        depositAmount: deposit,
+        codDepositAmount: deposit,
+        depositPaid: cod ? depositCovered(order) : Boolean(order?.isPaid),
+        depositPaidAt: order?.depositPaidAt || null,
+        amountDueNow: amountDueNow(order),
+        upfrontAmount: cod ? deposit : total,
+        balanceDueOnDelivery: balanceDueOnDelivery(order),
+    };
+};
+
+const paymentStatusFor = (order) => {
+    if (order?.isPaid) return 'PAID';
+    if (isCashOnDelivery(order?.paymentMethod) && depositCovered(order)) return 'DEPOSIT_PAID';
+    if (order?.deliveryFeePaid) return 'DELIVERY_PAID';
+    return 'PENDING';
+};
 
 // Apply a completed M-Pesa payment to an order, purpose-aware. Mutates
-// and returns the order; the caller persists it. Idempotent for delivery
-// payments: re-applying after deliveryFeePaid is set never double-counts
-// amountPaid (duplicate callbacks / reconciliation self-heal rely on it).
+// and returns the order; the caller persists it. Idempotent for partial
+// payments: re-applying after the deposit (or legacy delivery fee) is
+// covered never double-counts amountPaid (duplicate callbacks /
+// reconciliation self-heal rely on it).
 const applyPaymentToOrder = (order, payment, paidAmount, nowIso = new Date().toISOString()) => {
     if (!order) return order;
-    const purpose = payment?.purpose === 'delivery' ? 'delivery' : 'full';
+    const purpose = ['deposit', 'delivery'].includes(payment?.purpose)
+        ? payment.purpose : 'full';
     const total = Number(order.totalPrice || 0);
     let amount = Number(paidAmount ?? payment?.amount);
     if (!Number.isFinite(amount) || amount <= 0) amount = Number(payment?.amount || 0);
     if (!Number.isFinite(amount) || amount < 0) amount = 0;
 
-    if (purpose === 'delivery') {
-        if (!order.deliveryFeePaid) {
+    if (purpose === 'deposit' || purpose === 'delivery') {
+        // Skip the amountPaid add when this partial was already applied:
+        // a deposit once the deposit is covered, a legacy delivery fee
+        // once deliveryFeePaid is set. A legacy fee paid before the 50%
+        // rule still counts toward the deposit, and a deposit top-up
+        // (deposit not yet covered) still adds.
+        const alreadyApplied = purpose === 'deposit'
+            ? depositCovered(order)
+            : Boolean(order.deliveryFeePaid);
+        if (!alreadyApplied) {
             order.amountPaid = round2(orderAmountPaid(order) + amount);
+        }
+        if (purpose === 'delivery') {
             order.deliveryFeePaid = true;
             order.deliveryPaidAt = order.deliveryPaidAt || nowIso;
         }
-        // Only a delivery payment that actually covers the whole total
-        // (e.g. fee == total) may settle the order; otherwise the balance
-        // stays due in cash on delivery.
+        if (depositCovered(order)) {
+            order.depositPaid = true;
+            order.depositPaidAt = order.depositPaidAt || nowIso;
+            order.depositAmount = codDepositAmount(order);
+        }
+        // Only a partial payment that actually covers the whole total
+        // may settle the order; otherwise the remaining 50% stays due
+        // on delivery.
         if (!order.isPaid && total > 0 && orderBalanceDue(order) <= 0) {
             order.isPaid = true;
             order.paidAt = order.paidAt || nowIso;
@@ -333,6 +422,9 @@ const applyPaymentToOrder = (order, payment, paidAmount, nowIso = new Date().toI
         order.amountPaid = total > 0 ? round2(total) : round2(orderAmountPaid(order) + amount);
         order.deliveryFeePaid = true;
         order.deliveryPaidAt = order.deliveryPaidAt || nowIso;
+        order.depositPaid = true;
+        order.depositPaidAt = order.depositPaidAt || nowIso;
+        order.depositAmount = codDepositAmount(order);
         if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
     }
     order.balanceDue = orderBalanceDue(order);
@@ -365,6 +457,9 @@ const DELIVERY_SCHEMA_SQL = [
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS amount_paid NUMERIC(12,2) DEFAULT 0',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee_paid BOOLEAN DEFAULT false',
     'ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_paid_at TIMESTAMPTZ',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS deposit_amount NUMERIC(12,2)',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS deposit_paid BOOLEAN DEFAULT false',
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS deposit_paid_at TIMESTAMPTZ',
     "ALTER TABLE payments ADD COLUMN IF NOT EXISTS purpose VARCHAR(20) DEFAULT 'full'",
 ];
 const ensuredPools = new WeakMap();
@@ -398,6 +493,12 @@ module.exports = {
     orderDeliveryFee,
     orderAmountPaid,
     orderBalanceDue,
+    COD_DEPOSIT_PERCENT,
+    codDepositAmount,
+    depositCovered,
+    amountDueNow,
+    balanceDueOnDelivery,
+    paymentPlanFor,
     paymentStatusFor,
     applyPaymentToOrder,
     DELIVERY_SCHEMA_SQL,

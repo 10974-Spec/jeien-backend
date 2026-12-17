@@ -1,11 +1,16 @@
 const PDFDocument = require('pdfkit');
-const { isCashOnDelivery, orderAmountPaid, orderBalanceDue, round2 } = require('./delivery');
+const { isCashOnDelivery, orderAmountPaid, orderBalanceDue, paymentPlanFor, paymentStatusFor, round2 } = require('./delivery');
 
-// PAID only when the order is actually settled; a COD order whose upfront
-// delivery fee is paid reads DELIVERY_PAID, never PAID.
+// PAID only when the order is actually settled; a COD order whose 50%
+// deposit is paid reads DEPOSIT_PAID (legacy delivery-fee-only orders
+// read DELIVERY_PAID), never PAID.
 const invoicePaymentStatus = (order) => {
-    if (order && (order.isPaid || order.paymentStatus === 'PAID' || order.invoiceStatus === 'PAID')) return 'PAID';
-    if (order && (order.deliveryFeePaid || order.paymentStatus === 'DELIVERY_PAID')) return 'DELIVERY_PAID';
+    if (!order) return 'PENDING';
+    if (order.isPaid || order.paymentStatus === 'PAID' || order.invoiceStatus === 'PAID') return 'PAID';
+    const status = paymentStatusFor(order);
+    if (status !== 'PENDING') return status;
+    if (order.paymentStatus === 'DEPOSIT_PAID' || order.invoiceStatus === 'DEPOSIT_PAID') return 'DEPOSIT_PAID';
+    if (order.paymentStatus === 'DELIVERY_PAID' || order.invoiceStatus === 'DELIVERY_PAID') return 'DELIVERY_PAID';
     return 'PENDING';
 };
 
@@ -27,6 +32,7 @@ const orderMoney = (order = {}) => {
         amountPaid: orderAmountPaid(order),
         balanceDue: orderBalanceDue(order),
         deliveryFeePaid: Boolean(order.deliveryFeePaid || order.isPaid),
+        ...paymentPlanFor(order),
     };
 };
 
@@ -119,13 +125,21 @@ const documentLines = (order = {}, kind = 'invoice') => {
     lines.push(
         `Delivery fee: ${kes(money.deliveryFee)}`,
         `Total: ${kes(money.totalPrice)}`,
+    );
+    if (cod) {
+        lines.push(
+            `50% deposit due now: ${kes(money.depositAmount)}`,
+            `50% balance due on delivery: ${kes(money.balanceDueOnDelivery)}`,
+        );
+    }
+    lines.push(
         `${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`,
         `${isForm ? 'Balance due on delivery' : 'Balance Due'}: ${kes(money.balanceDue)}`,
     );
-    if (isForm && cod) {
-        lines.push(money.deliveryFeePaid
-            ? 'Cash on Delivery: delivery fee paid upfront; pay the balance in cash when your order is delivered.'
-            : 'Cash on Delivery: pay the delivery fee upfront via M-Pesa, then pay the balance in cash when your order is delivered.');
+    if (cod) {
+        lines.push(money.depositPaid
+            ? `Cash on Delivery: 50% deposit paid; pay the remaining balance of ${kes(money.balanceDue)} when your order is delivered.`
+            : `Cash on Delivery: pay the 50% deposit of ${kes(money.amountDueNow)} now via M-Pesa, then pay the remaining 50% (${kes(money.balanceDueOnDelivery)}) when your order is delivered.`);
     }
     return lines;
 };

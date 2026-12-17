@@ -14,9 +14,10 @@ const rowToPayment = (row) => {
         merchantRequestID: row.merchant_request_id,
         mpesaReceiptNumber: row.mpesa_receipt_number,
         status: row.status,
-        // 'full' settles the order; 'delivery' is the COD upfront
-        // delivery-fee payment and must never mark the order paid.
-        purpose: row.purpose === 'delivery' ? 'delivery' : 'full',
+        // 'full' (100% upfront) settles the order; 'deposit' is the COD
+        // 50% upfront payment and 'delivery' the legacy COD delivery-fee
+        // payment — neither may mark the order paid on its own.
+        purpose: ['deposit', 'delivery'].includes(row.purpose) ? row.purpose : 'full',
         resultDesc: row.result_desc,
         transactionDate: row.transaction_date,
         createdAt: row.created_at,
@@ -78,7 +79,7 @@ const Payment = {
         const { rows } = await pool.query(
             `INSERT INTO payments (order_id, user_id, amount, phone_number, checkout_request_id, merchant_request_id, status, purpose)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-            [data.order, data.user || null, data.amount, data.phoneNumber, data.checkoutRequestID, data.merchantRequestID, data.status || 'pending', data.purpose === 'delivery' ? 'delivery' : 'full']
+            [data.order, data.user || null, data.amount, data.phoneNumber, data.checkoutRequestID, data.merchantRequestID, data.status || 'pending', ['deposit', 'delivery'].includes(data.purpose) ? data.purpose : 'full']
         );
         return rowToPayment(rows[0]);
     },
@@ -87,7 +88,7 @@ const Payment = {
         const { rows } = await pool.query(
             `UPDATE payments SET status=$1, mpesa_receipt_number=$2, transaction_date=$3, result_desc=$4, purpose=$5
              WHERE id=$6 RETURNING *`,
-            [payment.status, payment.mpesaReceiptNumber || null, payment.transactionDate || null, payment.resultDesc || null, payment.purpose === 'delivery' ? 'delivery' : 'full', payment._id]
+            [payment.status, payment.mpesaReceiptNumber || null, payment.transactionDate || null, payment.resultDesc || null, ['deposit', 'delivery'].includes(payment.purpose) ? payment.purpose : 'full', payment._id]
         );
         return rowToPayment(rows[0]);
     },
