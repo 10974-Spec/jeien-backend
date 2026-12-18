@@ -31,7 +31,7 @@ assert.match(generateInvoice.documentLines(paid, 'invoice').join('\n'), /50% bal
 // All buyer choices (upfront, COD, both Import paths) from one server plan.
 const plan = paymentPlanFor(order);
 assert.deepStrictEqual(plan.paymentOptions.map(o => [o.plan, o.amountDueNow, o.balanceDueOnDelivery]),
-  [['upfront-100', 1950, 0], ['cod-50-50', 975, 975], ['import-confirm-first', 0, 975], ['import-deposit-50-50', 975, 975]]);
+  [['upfront-100', 1950, 0], ['cod-50-50', 975, 975], ['import-confirm-first-full', 0, 0], ['import-full-100', 1950, 0]]);
 // Odd total: exact half round2, balance is the remainder.
 const odd = paymentPlanFor({ paymentMethod: 'Cash on Delivery', totalPrice: 1951, amountPaid: 0 });
 assert.strictEqual(odd.depositAmount, 975.5);

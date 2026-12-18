@@ -83,18 +83,17 @@ const initiateStkPush = async (req, res) => {
     if (['cancelled', 'Cancelled', 'refunded'].includes(order.status)) {
         return res.status(400).json({ message: `Order is ${order.status}` });
     }
-    // Cash on Delivery: a 50% deposit of the server-computed total is
-    // paid now via M-Pesa (purpose 'deposit'); the remaining 50% is paid
-    // on delivery. Every other method pays 100% upfront (purpose
-    // 'full'). Amounts are recomputed from the stored order total either
-    // way — a client amount/deposit is never trusted. A legacy partial
-    // payment (old delivery-fee-only COD) counts toward the deposit, so
-    // only the unpaid part of the 50% is charged.
-    const cod = isCashOnDelivery(order.paymentMethod) || isImportOrder(order);
+    // Cash on Delivery: a 50% deposit is paid now via M-Pesa (purpose
+    // 'deposit'); the remaining 50% is paid on delivery. Import and
+    // upfront pay 100% on order (purpose 'full'); the Import full amount
+    // includes supplier handling, shipping, customs and warehouse
+    // charges. Amounts are recomputed server-side either way. Legacy
+    // partial payments count toward what remains due.
+    const cod = isCashOnDelivery(order.paymentMethod);
     const deliveryFee = orderDeliveryFee(order);
     const plan = paymentPlanFor(order);
     const purpose = cod ? 'deposit' : 'full';
-    if (plan.isImport && plan.importMode==='confirm-first' && plan.amountDueNow <= 0 && !plan.depositPaid) {
+    if (plan.isImport && plan.importMode==='confirm-first' && plan.amountDueNow <= 0 && !order.isPaid) {
         return res.status(400).json({
             message: 'Import quote not confirmed yet. No payment is due until JEIEN confirms availability, final price and arrival estimate.',
             ...plan, amountPaid: orderAmountPaid(order), balanceDue: orderBalanceDue(order),
@@ -149,7 +148,7 @@ const initiateStkPush = async (req, res) => {
             PhoneNumber: darajaPhone,
             CallBackURL: callbackUrl,
             AccountReference: `Order ${orderId}`,
-            TransactionDesc: cod ? '50% deposit for Order' : 'Payment for Order',
+            TransactionDesc: cod ? '50% deposit for Order' : plan.isImport ? 'Full amount for Import Order' : 'Payment for Order',
         };
 
         // darajaPost falls back default -> IPv6 -> IPv4 on network errors
@@ -218,6 +217,8 @@ const initiateStkPush = async (req, res) => {
                 Number(order.totalPrice || 0) - orderAmountPaid(order) - amount)) : 0,
             message: cod
                 ? `M-Pesa STK prompt sent to ${normalizedPhone} for the 50% deposit of KSh ${amount}. Pay the remaining balance on delivery. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`
+                : plan.isImport
+                ? `M-Pesa STK prompt sent to ${normalizedPhone} for the full Import amount of KSh ${amount} on order. Pay the full amount on order. The full amount includes supplier handling, shipping, customs and warehouse charges. No balance is due on delivery. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`
                 : `M-Pesa STK prompt sent to ${normalizedPhone} for the full amount of KSh ${amount}. No SMS/email confirmation will follow — contact the seller manually if the prompt does not arrive.`,
             sellerContact: manual.sellers,
             supportContact: manual.support,
@@ -300,9 +301,9 @@ const mpesaCallback = async (req, res) => {
             await Payment.save(payment);
 
             // Update Order, purpose-aware: a COD 50% deposit (or legacy
-            // delivery-fee) payment adds to amountPaid and marks the
-            // deposit paid, but does NOT mark the order paid — the
-            // remaining 50% is due on delivery.
+            // partial Import payment) adds to amountPaid but does NOT mark
+            // the order paid. COD remainder is due on delivery; Import
+            // remainder stays due on order.
             const order = await Order.findById(payment.order);
             if (order) {
                 applyPaymentToOrder(order, payment, paidAmount ?? payment.amount);
@@ -326,10 +327,14 @@ const mpesaCallback = async (req, res) => {
                     else if (smsPhone.startsWith('254')) smsPhone = '+' + smsPhone;
                     else if (!smsPhone.startsWith('+')) smsPhone = '+' + smsPhone;
 
-                    const msg = payment.purpose === 'deposit'
+                    const msg = payment.purpose === 'deposit' && isImportOrder(order)
+                        ? `Dear customer, KSh ${payment.amount} for your Jeien Import order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the remaining full-amount balance of KSh ${order.balanceDue} on order. The full amount includes supplier handling, shipping, customs and warehouse charges. Thank you!`
+                        : payment.purpose === 'deposit'
                         ? `Dear customer, the 50% deposit of KSh ${payment.amount} for your Jeien order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the remaining balance of KSh ${order.balanceDue} on delivery. Thank you!`
                         : payment.purpose === 'delivery'
                         ? `Dear customer, the delivery fee of KSh ${payment.amount} for your Jeien order ${order._id.toString().slice(-8).toUpperCase()} has been paid successfully. Please pay the balance of KSh ${order.balanceDue} on delivery. Thank you!`
+                        : isImportOrder(order)
+                        ? `Dear customer, your Jeien Import order ${order._id.toString().slice(-8).toUpperCase()} has been paid in full (KSh ${payment.amount}). The full amount includes supplier handling, shipping, customs and warehouse charges. No balance is due on delivery. Thank you!`
                         : `Dear customer, your Jeien order ${order._id.toString().slice(-8).toUpperCase()} of KSh ${payment.amount} has been paid successfully. Please contact the seller manually to confirm delivery. Thank you!`;
                     // Fail-soft + skipped when SMS is not configured.
                     try { await sendSMS(smsPhone, msg); } catch (_) {}

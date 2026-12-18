@@ -48,18 +48,22 @@ const isCashOnDelivery = (paymentMethod) => {
     const m = String(paymentMethod || '').trim().toLowerCase();
     return m === 'cod' || m.includes('cash on delivery');
 };
-// IMPORT is a fulfilment path, not local stock: two buyer paths.
+// IMPORT is a fulfilment path, not local stock: two buyer paths, both
+// pay the FULL amount on order (never a balance on delivery).
 // confirm-first = no payment until JEIEN confirms availability/final
-// price/ETA and admin records the quote; deposit = 50% now starts
-// sourcing, 50% on delivery (same deposit maths as COD).
+// price/ETA and admin records the quote, then the full quoted amount is
+// due; full = pay the full amount now to start sourcing. Muya John
+// confirmed the full amount includes supplier handling, shipping,
+// customs and warehouse charges.
+const IMPORT_FULL_TERMS = 'Pay the full amount on order. The full amount includes supplier handling, shipping, customs and warehouse charges.';
 const importModeOf = (orderOrMethod) => {
     const o = orderOrMethod && typeof orderOrMethod === 'object' ? orderOrMethod : null;
     const raw = String(o?.importMode || o?.import_mode || '').trim().toLowerCase();
     if (['confirm-first','confirm_first','confirm','quote'].includes(raw)) return 'confirm-first';
-    if (['deposit','immediate','immediate-deposit','50-deposit'].includes(raw)) return 'deposit';
+    if (['full','pay-full','full-amount','deposit','immediate','immediate-deposit','50-deposit'].includes(raw)) return 'full';
     const m = String(o?.paymentMethod || o?.payment_method || orderOrMethod || '').trim().toLowerCase();
     if (!m.includes('import')) return null;
-    return (m.includes('confirm') || m.includes('quote')) ? 'confirm-first' : 'deposit';
+    return (m.includes('confirm') || m.includes('quote')) ? 'confirm-first' : 'full';
 };
 const isImportOrder = (orderOrMethod) => Boolean(importModeOf(orderOrMethod))
     || String((orderOrMethod && typeof orderOrMethod==='object' ? (orderOrMethod.fulfilmentType||orderOrMethod.fulfillmentType||orderOrMethod.fulfilment_type) : '')||'').toLowerCase()==='import';
@@ -71,11 +75,11 @@ const parseImportSelection = (body = {}) => {
     if (!isImport) return { isImport:false, importMode:null, paymentMethod:null };
     let importMode = null;
     if (['confirm-first','confirm_first','confirm','quote'].includes(modeRaw)) importMode='confirm-first';
-    else if (['deposit','immediate','immediate-deposit','50-deposit'].includes(modeRaw)) importMode='deposit';
-    else if (modeRaw) return { ok:false, message:'Import mode must be confirm-first or deposit' };
+    else if (['full','pay-full','full-amount','deposit','immediate','immediate-deposit','50-deposit'].includes(modeRaw)) importMode='full';
+    else if (modeRaw) return { ok:false, message:'Import mode must be confirm-first or full' };
     else importMode = methodMode || 'confirm-first';
     return { ok:true, isImport:true, importMode,
-        paymentMethod: importMode==='confirm-first' ? 'Import - Confirm First' : 'Import - 50% Deposit' };
+        paymentMethod: importMode==='confirm-first' ? 'Import - Confirm First' : 'Import - Pay Full Amount' };
 };
 
 // Sum the per-vendor fees for the distinct vendors in a cart. A vendor
@@ -350,6 +354,9 @@ const codDepositAmount = (orderOrTotal) => {
 // a legacy delivery-fee payment that happened to cover half the total).
 const depositCovered = (order) => {
     if (!order) return false;
+    // Import has no deposit plan: depositPaid is only a legacy marker that
+    // an old 50% payment was already applied (duplicate-callback guard).
+    if (isImportOrder(order)) return Boolean(order.isPaid || order.depositPaid);
     if (order.isPaid || order.depositPaid) return true;
     const deposit = codDepositAmount(order);
     return deposit > 0 && orderAmountPaid(order) + 0.01 >= deposit;
@@ -361,9 +368,11 @@ const amountDueNow = (order) => {
     if (!order || order.isPaid) return 0;
     if (isImportOrder(order)) {
         // Confirm-first: nothing due until admin confirms the quote.
+        // Both paths then owe the FULL remaining amount on order; any
+        // legacy 50% payment counts toward it, never toward delivery.
         if (importModeOf(order)==='confirm-first'
-            && !['quote_confirmed','deposit_paid','ordered','shipped','arrived','out_for_delivery'].includes(String(order.importStatus||order.import_status||'quote_pending'))) return 0;
-        return round2(Math.max(0, codDepositAmount(order) - orderAmountPaid(order)));
+            && !['quote_confirmed','payment_pending','deposit_pending','deposit_paid','ordered','shipped','arrived','out_for_delivery'].includes(String(order.importStatus||order.import_status||'quote_pending'))) return 0;
+        return orderBalanceDue(order);
     }
     if (isCashOnDelivery(order.paymentMethod)) {
         return round2(Math.max(0, codDepositAmount(order) - orderAmountPaid(order)));
@@ -376,7 +385,8 @@ const amountDueNow = (order) => {
 // the figure for those.
 const balanceDueOnDelivery = (order) => {
     if (!order || order.isPaid) return 0;
-    if (!isCashOnDelivery(order.paymentMethod) && !isImportOrder(order)) return 0;
+    // Import is paid in full on order — no balance on delivery, ever.
+    if (!isCashOnDelivery(order.paymentMethod)) return 0;
     const deposit = codDepositAmount(order);
     const paidTowardDeposit = Math.min(orderAmountPaid(order), deposit);
     return round2(Math.max(0, Number(order.totalPrice || 0) - deposit
@@ -388,24 +398,27 @@ const paymentPlanFor = (order) => {
     const imp = isImportOrder(order);
     const importMode = imp ? importModeOf(order) : null;
     const total = round2(Number(order?.totalPrice || 0));
-    const deposit = (cod || imp) ? codDepositAmount(order) : 0;
+    const deposit = cod ? codDepositAmount(order) : 0;
     return {
         isCod: cod,
         isImport: imp,
         fulfilmentType: imp ? 'import' : 'local',
         importMode,
-        importStatus: imp ? (order?.importStatus || order?.import_status || (importMode==='confirm-first' ? 'quote_pending' : 'deposit_pending')) : null,
+        importStatus: imp ? (['deposit_pending','deposit_paid'].includes(String(order?.importStatus || order?.import_status || '')) && !order?.isPaid ? 'payment_pending' : (order?.importStatus || order?.import_status || (importMode==='confirm-first' ? 'quote_pending' : 'payment_pending'))) : null,
         importQuoteTotal: order?.importQuoteTotal ?? order?.import_quote_total ?? null,
         importEta: order?.importEta || order?.import_eta || null,
         importQuoteNote: order?.importQuoteNote || order?.import_quote_note || null,
         importQuoteConfirmedAt: order?.importQuoteConfirmedAt || order?.import_quote_confirmed_at || null,
-        paymentPlan: imp ? (importMode==='confirm-first' ? 'import-confirm-first' : 'import-deposit-50-50') : (cod ? 'cod-50-50' : 'upfront-100'),
-        depositPercent: (cod || imp) ? COD_DEPOSIT_PERCENT : 100,
+        paymentPlan: imp ? (importMode==='confirm-first' ? 'import-confirm-first-full' : 'import-full-100') : (cod ? 'cod-50-50' : 'upfront-100'),
+        depositPercent: cod ? COD_DEPOSIT_PERCENT : 100,
         depositAmount: deposit,
         codDepositAmount: deposit,
-        depositPaid: (cod || imp) ? depositCovered(order) : Boolean(order?.isPaid),
+        depositPaid: cod ? depositCovered(order) : Boolean(order?.isPaid),
         depositPaidAt: order?.depositPaidAt || null,
         amountDueNow: amountDueNow(order),
+        fullAmount: total,
+        importFullAmount: imp ? total : null,
+        importTerms: imp ? IMPORT_FULL_TERMS : null,
         upfrontAmount: imp ? amountDueNow(order) : (cod ? deposit : total),
         balanceDueOnDelivery: balanceDueOnDelivery(order),
         // Both buyer payment agreements, server-computed from the same
@@ -415,8 +428,8 @@ const paymentPlanFor = (order) => {
         paymentOptions: [
             { plan: 'upfront-100', label: 'UPFRONT — pay 100% now', amountDueNow: total, balanceDueOnDelivery: 0, total },
             { plan: 'cod-50-50', label: 'CASH ON DELIVERY — 50% deposit now, 50% on delivery', amountDueNow: codDepositAmount(order), balanceDueOnDelivery: round2(Math.max(0, total - codDepositAmount(order))), total },
-            { plan: 'import-confirm-first', label: 'IMPORT — confirm price/ETA first, then 50% deposit, 50% on delivery', amountDueNow: 0, depositAfterQuote: codDepositAmount(order), balanceDueOnDelivery: round2(Math.max(0, total - codDepositAmount(order))), total },
-            { plan: 'import-deposit-50-50', label: 'IMPORT — 50% deposit now, 50% on delivery', amountDueNow: codDepositAmount(order), balanceDueOnDelivery: round2(Math.max(0, total - codDepositAmount(order))), total },
+            { plan: 'import-confirm-first-full', label: `IMPORT — confirm price/ETA first, then pay the full amount on order. ${IMPORT_FULL_TERMS}`, amountDueNow: 0, fullAmountAfterQuote: total, balanceDueOnDelivery: 0, total },
+            { plan: 'import-full-100', label: `IMPORT — pay the full amount on order now. ${IMPORT_FULL_TERMS}`, amountDueNow: total, fullAmount: total, balanceDueOnDelivery: 0, total },
         ],
     };
 };
@@ -424,10 +437,9 @@ const paymentPlanFor = (order) => {
 const paymentStatusFor = (order) => {
     if (order?.isPaid) return 'PAID';
     if (isImportOrder(order)) {
-        if (depositCovered(order)) return 'IMPORT_DEPOSIT_PAID';
         if (importModeOf(order)==='confirm-first'
-            && !['quote_confirmed','deposit_paid','ordered','shipped','arrived','out_for_delivery'].includes(String(order.importStatus||order.import_status||'quote_pending'))) return 'IMPORT_QUOTE_PENDING';
-        return 'IMPORT_DEPOSIT_PENDING';
+            && !['quote_confirmed','payment_pending','deposit_pending','deposit_paid','ordered','shipped','arrived','out_for_delivery'].includes(String(order.importStatus||order.import_status||'quote_pending'))) return 'IMPORT_QUOTE_PENDING';
+        return 'IMPORT_PAYMENT_PENDING';
     }
     if (isCashOnDelivery(order?.paymentMethod) && depositCovered(order)) return 'DEPOSIT_PAID';
     if (order?.deliveryFeePaid) return 'DELIVERY_PAID';
@@ -464,11 +476,17 @@ const applyPaymentToOrder = (order, payment, paidAmount, nowIso = new Date().toI
             order.deliveryFeePaid = true;
             order.deliveryPaidAt = order.deliveryPaidAt || nowIso;
         }
-        if (depositCovered(order)) {
+        if (isImportOrder(order)) {
+            // Legacy 50% Import payment: counts toward the full amount;
+            // the remainder stays due on order, not on delivery.
+            order.depositPaid = true;
+            order.depositPaidAt = order.depositPaidAt || nowIso;
+            order.depositAmount = 0;
+            if (['quote_pending','quote_confirmed','deposit_pending','deposit_paid'].includes(String(order.importStatus||'payment_pending'))) order.importStatus = 'payment_pending';
+        } else if (depositCovered(order)) {
             order.depositPaid = true;
             order.depositPaidAt = order.depositPaidAt || nowIso;
             order.depositAmount = codDepositAmount(order);
-            if (isImportOrder(order) && ['quote_pending','quote_confirmed','deposit_pending'].includes(String(order.importStatus||'deposit_pending'))) order.importStatus = 'deposit_paid';
         }
         // Only a partial payment that actually covers the whole total
         // may settle the order; otherwise the remaining 50% stays due
@@ -486,7 +504,8 @@ const applyPaymentToOrder = (order, payment, paidAmount, nowIso = new Date().toI
         order.deliveryPaidAt = order.deliveryPaidAt || nowIso;
         order.depositPaid = true;
         order.depositPaidAt = order.depositPaidAt || nowIso;
-        order.depositAmount = codDepositAmount(order);
+        order.depositAmount = isCashOnDelivery(order.paymentMethod) ? codDepositAmount(order) : 0;
+        if (isImportOrder(order) && ['quote_pending','quote_confirmed','payment_pending','deposit_pending','deposit_paid'].includes(String(order.importStatus||'payment_pending'))) order.importStatus = 'ordered';
         if (!order.status || String(order.status).toLowerCase() === 'pending') order.status = 'paid';
     }
     order.balanceDue = orderBalanceDue(order);
@@ -559,6 +578,7 @@ module.exports = {
     CBD_INCLUDED_WEIGHT_KG,
     isCashOnDelivery,
     isImportOrder,
+    IMPORT_FULL_TERMS,
     importModeOf,
     parseImportSelection,
     computeDeliveryFee,
