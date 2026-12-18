@@ -1,5 +1,5 @@
 const PDFDocument = require('pdfkit');
-const { isCashOnDelivery, orderAmountPaid, orderBalanceDue, paymentPlanFor, paymentStatusFor, round2 } = require('./delivery');
+const { isCashOnDelivery, isImportOrder, orderAmountPaid, orderBalanceDue, paymentPlanFor, paymentStatusFor, round2 } = require('./delivery');
 
 // PAID only when the order is actually settled; a COD order whose 50%
 // deposit is paid reads DEPOSIT_PAID (legacy delivery-fee-only orders
@@ -75,6 +75,7 @@ const documentLines = (order = {}, kind = 'invoice') => {
     const money = orderMoney(order);
     const status = invoicePaymentStatus(order);
     const cod = isCashOnDelivery(order.paymentMethod);
+    const imp = isImportOrder(order);
     const lines = [
         isForm ? 'ORDER FORM' : 'Invoice',
         `${isForm ? 'Order Form Number' : 'Invoice Number'}: ${order._id}`,
@@ -109,7 +110,20 @@ const documentLines = (order = {}, kind = 'invoice') => {
         `Delivery fee: ${kes(money.deliveryFee)}`,
         `Total: ${kes(money.totalPrice)}`,
     );
-    if (cod) {
+    if (imp) {
+        lines.push(`Fulfilment: IMPORT (${money.importMode === 'confirm-first' ? 'confirm price/ETA first' : '50% deposit now'}) — not local stock, not 7-hour delivery`);
+        lines.push(`Import status: ${money.importStatus || 'quote_pending'}`);
+        if (money.importEta) lines.push(`Import ETA: ${money.importEta}`);
+        if (money.importQuoteTotal) lines.push(`Confirmed import quote total: ${kes(money.importQuoteTotal)}`);
+        if (money.importMode === 'confirm-first' && money.amountDueNow <= 0 && !money.depositPaid) {
+            lines.push('No payment due yet: JEIEN confirms availability, final price and arrival estimate first.');
+            lines.push(`After quote approval, 50% deposit: ${kes(money.depositAmount)}`);
+        } else {
+            lines.push(money.depositPaid ? `50% import deposit paid: ${kes(money.depositAmount)}` : `50% import deposit due now: ${kes(money.amountDueNow)}`);
+        }
+        lines.push(`50% balance due on delivery: ${kes(money.balanceDueOnDelivery)}`);
+        lines.push(`${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`);
+    } else if (cod) {
         // COD truth is deposit + balance-on-delivery (= total). Never add
         // a generic balance-due line here: before the deposit is paid
         // total-amountPaid is the whole total, which buyers read as the

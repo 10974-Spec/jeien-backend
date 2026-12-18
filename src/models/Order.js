@@ -1,7 +1,7 @@
 const { pool } = require('../config/db');
 const { ensureGuestSchema } = require('../utils/guestCheckout');
 const { ensureAgreementSchema } = require('../utils/agreements');
-const { ensureDeliverySchema, round2, isCashOnDelivery, codDepositAmount, depositCovered, paymentPlanFor, paymentStatusFor } = require('../utils/delivery');
+const { ensureDeliverySchema, round2, isCashOnDelivery, isImportOrder, importModeOf, codDepositAmount, depositCovered, paymentPlanFor, paymentStatusFor } = require('../utils/delivery');
 const { ensureShippingZoneSchema, orderShippingZone, selectionsFromBreakdown } = require('../utils/shippingZones');
 
 const rowToOrder = (row) => {
@@ -19,12 +19,16 @@ const rowToOrder = (row) => {
     if (isPaid && totalPrice > amountPaid) amountPaid = totalPrice;
     const deliveryFeePaid = Boolean(row.delivery_fee_paid) || isPaid;
     const cod = isCashOnDelivery(row.payment_method);
-    const depositAmount = cod ? codDepositAmount(totalPrice) : 0;
+    const imp = isImportOrder({ paymentMethod: row.payment_method, importMode: row.import_mode, fulfilmentType: row.fulfilment_type });
+    const importMode = imp ? importModeOf({ paymentMethod: row.payment_method, importMode: row.import_mode }) : null;
+    const importStatus = imp ? (row.import_status || (importMode==='confirm-first' ? 'quote_pending' : 'deposit_pending')) : null;
+    const depositAmount = (cod || imp) ? codDepositAmount(totalPrice) : 0;
     const depositPaid = isPaid || Boolean(row.deposit_paid)
-        || (cod && depositAmount > 0 && amountPaid + 0.01 >= depositAmount);
+        || ((cod || imp) && depositAmount > 0 && amountPaid + 0.01 >= depositAmount);
     const paymentStatus = paymentStatusFor({
         isPaid, paymentMethod: row.payment_method, totalPrice,
-        amountPaid, deliveryFeePaid, depositPaid,
+        amountPaid, deliveryFeePaid, depositPaid, importMode, importStatus,
+        fulfilmentType: row.fulfilment_type,
     });
     return {
         _id: row.id, id: row.id,
@@ -47,7 +51,17 @@ const rowToOrder = (row) => {
         ...paymentPlanFor({
             paymentMethod: row.payment_method, totalPrice, amountPaid,
             isPaid, depositPaid, depositPaidAt: row.deposit_paid_at || null,
+            importMode, importStatus, fulfilmentType: row.fulfilment_type,
+            importQuoteTotal: row.import_quote_total, importEta: row.import_eta,
+            importQuoteNote: row.import_quote_note,
+            importQuoteConfirmedAt: row.import_quote_confirmed_at,
         }),
+        fulfilmentType: imp ? 'import' : (row.fulfilment_type || 'local'),
+        importMode, importStatus,
+        importQuoteTotal: row.import_quote_total === null || row.import_quote_total === undefined ? null : parseFloat(row.import_quote_total),
+        importEta: row.import_eta || null,
+        importQuoteNote: row.import_quote_note || null,
+        importQuoteConfirmedAt: row.import_quote_confirmed_at || null,
         // delivery_distance_km stores km beyond Nairobi CBD.
         deliveryDistanceKm: parseFloat(row.delivery_distance_km || 0),
         deliveryDistanceBeyondCbdKm: parseFloat(row.delivery_distance_km || 0),
@@ -207,12 +221,14 @@ const Order = {
                      deposit_amount, deposit_paid, deposit_paid_at,
                      delivery_distance_km, delivery_volume_litres, delivery_breakdown,
                      shipping_zone_id, shipping_zone_name, shipping_zone_areas,
-                     delivery_weight_kg, delivery_adjustment_ksh, delivery_adjustment_note)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31) RETURNING *`,
+                     delivery_weight_kg, delivery_adjustment_ksh, delivery_adjustment_note,
+                     fulfilment_type, import_mode, import_status,
+                     import_quote_total, import_eta, import_quote_note, import_quote_confirmed_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38) RETURNING *`,
                 [
                     data.user || null, JSON.stringify(data.shippingAddress || {}),
                     data.paymentMethod || 'M-Pesa',
-                    data.totalPrice || 0, 'pending',
+                    data.totalPrice || 0, data.status || 'pending',
                     data.guestName || null, data.guestPhone || null,
                     data.guestEmail || null, data.guestTokenHash || null,
                     Boolean(data.isGuest || !data.user),
@@ -222,7 +238,7 @@ const Order = {
                     data.taxPrice || 0, data.discount || 0,
                     data.amountPaid || 0,
                     Boolean(data.deliveryFeePaid), data.deliveryPaidAt || null,
-                    isCashOnDelivery(data.paymentMethod)
+                    (isCashOnDelivery(data.paymentMethod) || isImportOrder(data))
                         ? codDepositAmount(data.totalPrice) : null,
                     Boolean(data.depositPaid), data.depositPaidAt || null,
                     data.deliveryDistanceKm || 0, data.deliveryVolumeLitres || 0,
@@ -233,6 +249,13 @@ const Order = {
                     data.deliveryWeightKg || 0,
                     data.deliveryAdjustmentKsh || 0,
                     data.deliveryAdjustmentNote || null,
+                    data.fulfilmentType || (isImportOrder(data) ? 'import' : 'local'),
+                    data.importMode || null,
+                    data.importStatus || null,
+                    data.importQuoteTotal ?? null,
+                    data.importEta || null,
+                    data.importQuoteNote || null,
+                    data.importQuoteConfirmedAt || null,
                 ]
             );
             const order = rowToOrder(rows[0]);
@@ -266,8 +289,11 @@ const Order = {
              delivery_weight_kg=$20, delivery_adjustment_ksh=$21,
              delivery_adjustment_note=$22,
              deposit_amount=$23, deposit_paid=$24, deposit_paid_at=$25,
+             fulfilment_type=$26, import_mode=$27, import_status=$28,
+             import_quote_total=$29, import_eta=$30, import_quote_note=$31,
+             import_quote_confirmed_at=$32,
              updated_at=NOW()
-             WHERE id=$26 RETURNING *`,
+             WHERE id=$33 RETURNING *`,
             [
                 order.paymentMethod, JSON.stringify(order.paymentResult || {}),
                 order.totalPrice, order.isPaid || false, order.paidAt || null,
@@ -284,10 +310,17 @@ const Order = {
                 order.deliveryWeightKg || 0,
                 order.deliveryAdjustmentKsh || 0,
                 order.deliveryAdjustmentNote || null,
-                isCashOnDelivery(order.paymentMethod)
+                (isCashOnDelivery(order.paymentMethod) || isImportOrder(order))
                     ? codDepositAmount(order.totalPrice) : null,
-                Boolean(order.isPaid || (isCashOnDelivery(order.paymentMethod) && depositCovered(order))),
+                Boolean(order.isPaid || ((isCashOnDelivery(order.paymentMethod) || isImportOrder(order)) && depositCovered(order))),
                 order.depositPaidAt || null,
+                order.fulfilmentType || (isImportOrder(order) ? 'import' : 'local'),
+                order.importMode || null,
+                order.importStatus || null,
+                order.importQuoteTotal ?? null,
+                order.importEta || null,
+                order.importQuoteNote || null,
+                order.importQuoteConfirmedAt || null,
                 order._id,
             ]
         );

@@ -7,7 +7,7 @@ const Product = require('../models/Product');
 const sendSMS = require('../utils/sms');
 const { reconcileOrders } = require('../utils/paymentReconciliation');
 const { publicOrder, buyerPhone, buyerName, buyerEmail } = require('../utils/guestCheckout');
-const { isCashOnDelivery } = require('../utils/delivery');
+const { isCashOnDelivery, isImportOrder, codDepositAmount } = require('../utils/delivery');
 const stripPassword = (u) => { if (!u) return u; const { password, passwordResetToken, ...rest } = u; return rest; };
 
 // ─── USER MANAGEMENT ──────────────────────────────────────────────────────────
@@ -172,11 +172,33 @@ const cancelOrder = async (req, res) => {
 const updateOrderStatus = async (req, res) => {
     try {
         const { status } = req.body;
-        const allowed = ['pending', 'paid', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded'];
-        if (!allowed.includes(status)) return res.status(400).json({ message: 'Invalid order status' });
+        const allowed = ['pending', 'quote_pending', 'paid', 'processing', 'shipped', 'delivered', 'completed', 'cancelled', 'refunded'];
+        const importAllowed = ['quote_pending','quote_confirmed','deposit_pending','deposit_paid','ordered','shipped','arrived','out_for_delivery','delivered','cancelled'];
+        if (status && !allowed.includes(status)) return res.status(400).json({ message: 'Invalid order status' });
+        if (req.body.importStatus && !importAllowed.includes(req.body.importStatus)) return res.status(400).json({ message: 'Invalid import status' });
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ message: 'Order not found' });
-        order.status = status;
+        // Import quote confirmation: admin records final landed total +
+        // ETA; only then does the 50% deposit become due (confirm-first).
+        if (req.body.importQuoteTotal !== undefined || req.body.importEta !== undefined || req.body.importQuoteNote !== undefined || req.body.importStatus) {
+            if (!isImportOrder(order)) return res.status(400).json({ message: 'Order is not an Import order' });
+            if (req.body.importQuoteTotal !== undefined) {
+                const q = Number(req.body.importQuoteTotal);
+                if (!Number.isFinite(q) || q <= 0) return res.status(400).json({ message: 'Import quote total must be above zero' });
+                order.importQuoteTotal = Math.round(q*100)/100;
+                order.totalPrice = order.importQuoteTotal;
+                order.depositAmount = codDepositAmount(order.totalPrice);
+                order.balanceDue = Math.max(0, order.totalPrice - Number(order.amountPaid||0));
+            }
+            if (req.body.importEta !== undefined) order.importEta = String(req.body.importEta||'').trim().slice(0,200) || null;
+            if (req.body.importQuoteNote !== undefined) order.importQuoteNote = String(req.body.importQuoteNote||'').trim().slice(0,500) || null;
+            order.importStatus = req.body.importStatus || 'quote_confirmed';
+            if (order.importStatus === 'quote_confirmed') {
+                order.importQuoteConfirmedAt = order.importQuoteConfirmedAt || new Date().toISOString();
+                if (['quote_pending','pending'].includes(String(order.status))) order.status = 'pending';
+            }
+        }
+        if (status) order.status = status;
         if (status === 'paid' && !order.isPaid) {
             order.isPaid = true; order.paidAt = new Date().toISOString();
             order.amountPaid = Number(order.totalPrice || 0);
@@ -188,7 +210,8 @@ const updateOrderStatus = async (req, res) => {
         }
         // COD delivered via admin status: remaining 50% collected, same
         // settle as PUT /orders/:id/deliver (admin override, no block).
-        if (status === 'delivered' && !order.isPaid && isCashOnDelivery(order.paymentMethod)) {
+        if (status === 'delivered' && isImportOrder(order)) order.importStatus = 'delivered';
+        if (status === 'delivered' && !order.isPaid && (isCashOnDelivery(order.paymentMethod) || isImportOrder(order))) {
             order.isPaid = true; order.paidAt = new Date().toISOString();
             order.amountPaid = Number(order.totalPrice || 0);
             order.deliveryFeePaid = true;
