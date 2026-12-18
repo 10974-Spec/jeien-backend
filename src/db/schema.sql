@@ -367,3 +367,11 @@ WHERE NOT EXISTS (
     SELECT 1 FROM shipping_zones
     WHERE vendor_id IS NULL AND LOWER(name) = 'nairobi cbd'
 );
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfilment_type VARCHAR(20) DEFAULT 'local';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS import_mode VARCHAR(30);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS import_status VARCHAR(40);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS import_quote_total NUMERIC(12,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS import_eta TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS import_quote_note TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS import_quote_confirmed_at TIMESTAMPTZ;

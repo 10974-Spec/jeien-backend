@@ -7,7 +7,7 @@ const { reconcileOrder, reconcileOrders } = require('../utils/paymentReconciliat
 const sendSMS = require('../utils/sms');
 const generateInvoice = require('../utils/pdf');
 const { generateOrderForm, orderMoney } = generateInvoice;
-const { computeDeliveryQuote, parseDeliveryInput, MAX_DELIVERY_FEE, isCashOnDelivery, codDepositAmount, depositCovered, paymentPlanFor, paymentStatusFor } = require('../utils/delivery');
+const { computeDeliveryQuote, parseDeliveryInput, MAX_DELIVERY_FEE, isCashOnDelivery, isImportOrder, parseImportSelection, codDepositAmount, depositCovered, paymentPlanFor, paymentStatusFor } = require('../utils/delivery');
 const { normalizePhone } = require('../utils/vendorOtp');
 const {
     parseGuestCheckout, normalizeShippingAddress, optionalEmail,
@@ -82,7 +82,10 @@ const canAccessOrder = (req, order, { vendorItems = false } = {}) => {
 // a tampered itemsPrice/totalPrice/price in the request is ignored.
 const addOrderItems = async (req, res) => {
     try {
-        const { orderItems, shippingAddress, paymentMethod, couponCode } = req.body;
+        const { orderItems, shippingAddress, couponCode } = req.body;
+        const importSel = parseImportSelection(req.body);
+        if (importSel.ok === false) return res.status(400).json({ message: importSel.message });
+        const paymentMethod = importSel.isImport ? importSel.paymentMethod : req.body.paymentMethod;
         // Buyer agreement: after cart, before payment — no order/payment without it.
         const buyerAgreement = parseBuyerAgreement(req.body);
         const shippingPrice = req.body.shippingPrice === undefined ? 0 : Number(req.body.shippingPrice);
@@ -137,7 +140,9 @@ const addOrderItems = async (req, res) => {
             }
             const vendorId = product.vendor?._id || product.vendor;
             if (!vendorId) return res.status(400).json({ message: `Product ${productId} has no vendor assigned` });
-            if (Number(product.stock) < quantity) {
+            // Import items are not local stock: quantity is sourced after
+            // confirmation/deposit, so local stock never blocks Import.
+            if (!importSel.isImport && Number(product.stock) < quantity) {
                 return res.status(400).json({ message: `Only ${product.stock} of ${product.name} left in stock` });
             }
             // Wholesale tier is also server-derived.
@@ -306,7 +311,11 @@ const addOrderItems = async (req, res) => {
             deliveryFeePaid: false,
             // COD: 50% deposit of the server-computed total due now,
             // remaining 50% on delivery. Upfront methods: 100% now.
-            depositAmount: isCashOnDelivery(paymentMethod) ? codDepositAmount(totalPrice) : 0,
+            depositAmount: (isCashOnDelivery(paymentMethod) || importSel.isImport) ? codDepositAmount(totalPrice) : 0,
+            fulfilmentType: importSel.isImport ? 'import' : 'local',
+            importMode: importSel.importMode,
+            importStatus: importSel.isImport ? (importSel.importMode==='confirm-first' ? 'quote_pending' : 'deposit_pending') : null,
+            status: importSel.isImport && importSel.importMode==='confirm-first' ? 'quote_pending' : 'pending',
             depositPaid: false,
             deliveryDistanceKm: deliveryQuote.distanceKm,
             deliveryDistanceBeyondCbdKm: deliveryQuote.distanceBeyondCbdKm,
@@ -321,7 +330,7 @@ const addOrderItems = async (req, res) => {
             shippingZoneName: orderZoneSnapshot.shippingZoneName,
             shippingZoneAreas: orderZoneSnapshot.shippingZoneAreas,
             balanceDue: totalPrice,
-            paymentStatus: 'PENDING',
+            paymentStatus: importSel.isImport ? (importSel.importMode==='confirm-first' ? 'IMPORT_QUOTE_PENDING' : 'IMPORT_DEPOSIT_PENDING') : 'PENDING',
             totalPrice,
             buyerAgreementVersion: buyerAgreement.version,
             buyerAgreementAcceptedAt: buyerAgreement.acceptedAt,
@@ -331,7 +340,11 @@ const addOrderItems = async (req, res) => {
         const plan = paymentPlanFor(createdOrder);
         await notifyBuyerSms(buyerSmsPhone,
             `Jeien: order ${orderRef(createdOrder)} received, total KSh ${totalPrice}. `
-            + (plan.isCod
+            + (plan.isImport && plan.importMode==='confirm-first'
+                ? `IMPORT: we confirm availability, final price and arrival estimate first. No payment yet. After you approve the quote, pay 50% deposit, then 50% on delivery. `
+                : plan.isImport
+                ? `IMPORT: pay the 50% deposit of KSh ${plan.depositAmount} now via M-Pesa to start sourcing; pay the remaining 50% (KSh ${plan.balanceDueOnDelivery}) on delivery. Import takes longer than local delivery. `
+                : plan.isCod
                 ? `Pay the 50% deposit of KSh ${plan.depositAmount} now via M-Pesa; pay the remaining 50% (KSh ${plan.balanceDueOnDelivery}) on delivery. `
                 : `Pay the full amount of KSh ${totalPrice} upfront via M-Pesa. `)
             + `Track it with your phone number + order ID ${createdOrder._id}.`);
@@ -521,7 +534,7 @@ const updateOrderToDelivered = async (req, res) => {
     const order = await Order.findById(req.params.id);
 
     if (order) {
-        const cod = isCashOnDelivery(order.paymentMethod);
+        const cod = isCashOnDelivery(order.paymentMethod) || isImportOrder(order);
         if (!order.isPaid) {
             // COD orders may be delivered once the 50% deposit was paid
             // (legacy orders: once their delivery fee was paid under the
@@ -531,7 +544,7 @@ const updateOrderToDelivered = async (req, res) => {
             if (!depositCovered(order) && !order.deliveryFeePaid) {
                 const plan = paymentPlanFor(order);
                 return res.status(400).json({
-                    message: `50% deposit of KSh ${plan.amountDueNow} has not been paid for this Cash on Delivery order`,
+                    message: `50% deposit of KSh ${plan.amountDueNow} has not been paid for this order`,
                     ...plan,
                 });
             }
@@ -540,6 +553,7 @@ const updateOrderToDelivered = async (req, res) => {
             return res.status(400).json({ message: `Order is already ${order.status}` });
         }
         order.status = 'delivered';
+        if (isImportOrder(order)) order.importStatus = 'delivered';
         if (cod && !order.isPaid) {
             // Cash balance collected on delivery: the order is now paid.
             order.isPaid = true;

@@ -28,10 +28,10 @@ const paid = { ...order, amountPaid: 975, depositPaid: true, paymentStatus: 'DEP
 assert.match(generateInvoice.documentLines(paid, 'invoice').join('\n'), /50% deposit paid: KSh 975\.00/);
 assert.match(generateInvoice.documentLines(paid, 'invoice').join('\n'), /50% balance due on delivery: KSh 975\.00/);
 
-// Both buyer choices from one server plan.
+// All buyer choices (upfront, COD, both Import paths) from one server plan.
 const plan = paymentPlanFor(order);
 assert.deepStrictEqual(plan.paymentOptions.map(o => [o.plan, o.amountDueNow, o.balanceDueOnDelivery]),
-  [['upfront-100', 1950, 0], ['cod-50-50', 975, 975]]);
+  [['upfront-100', 1950, 0], ['cod-50-50', 975, 975], ['import-confirm-first', 0, 975], ['import-deposit-50-50', 975, 975]]);
 // Odd total: exact half round2, balance is the remainder.
 const odd = paymentPlanFor({ paymentMethod: 'Cash on Delivery', totalPrice: 1951, amountPaid: 0 });
 assert.strictEqual(odd.depositAmount, 975.5);

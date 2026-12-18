@@ -1,6 +1,6 @@
 const { darajaPost, formatDarajaError, describeDarajaError } = require('../utils/darajaHttp');
 const {
-    isCashOnDelivery, orderDeliveryFee, orderBalanceDue, orderAmountPaid,
+    isCashOnDelivery, isImportOrder, orderDeliveryFee, orderBalanceDue, orderAmountPaid,
     applyPaymentToOrder, paymentPlanFor, paymentStatusFor, round2,
 } = require('../utils/delivery');
 const getMpesaToken = require('../utils/mpesaToken');
@@ -90,10 +90,16 @@ const initiateStkPush = async (req, res) => {
     // way — a client amount/deposit is never trusted. A legacy partial
     // payment (old delivery-fee-only COD) counts toward the deposit, so
     // only the unpaid part of the 50% is charged.
-    const cod = isCashOnDelivery(order.paymentMethod);
+    const cod = isCashOnDelivery(order.paymentMethod) || isImportOrder(order);
     const deliveryFee = orderDeliveryFee(order);
     const plan = paymentPlanFor(order);
     const purpose = cod ? 'deposit' : 'full';
+    if (plan.isImport && plan.importMode==='confirm-first' && plan.amountDueNow <= 0 && !plan.depositPaid) {
+        return res.status(400).json({
+            message: 'Import quote not confirmed yet. No payment is due until JEIEN confirms availability, final price and arrival estimate.',
+            ...plan, amountPaid: orderAmountPaid(order), balanceDue: orderBalanceDue(order),
+        });
+    }
     if (cod && plan.amountDueNow <= 0) {
         return res.status(400).json({
             message: '50% deposit already paid. Pay the remaining balance on delivery.',
