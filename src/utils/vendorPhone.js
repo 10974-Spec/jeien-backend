@@ -28,7 +28,7 @@ const phoneOnlyVendorLogin = async ({ User, body = {} }) => {
   }
 
   const clean = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
-  const name = clean(body.name, 120);
+  const name = clean(body.name, 255)?.replace(/\s+/g, ' ') || null;
   const storeName = clean(body.storeName, 120);
   const email = clean(body.email, 254)?.toLowerCase() || null;
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {

@@ -21,7 +21,9 @@ const notify = (type, title, message, data = {}) =>
 // @access  Public
 const registerUser = async (req, res) => {
     try {
-        const { name, password, phone, role, storeName, idNumber, storeDescription } = req.body;
+        const { password, phone, role, storeName, idNumber, storeDescription } = req.body;
+        // Full registration name: 1, 2, 3 or more names; collapse repeated spaces.
+        const name = String(req.body.name || '').trim().replace(/\s+/g, ' ');
         const email = typeof req.body.email === 'string' && req.body.email.trim()
             ? req.body.email.trim().toLowerCase() : null;
         // Public registration can never mint an admin (or any other role).
@@ -29,7 +31,7 @@ const registerUser = async (req, res) => {
         if (!['user', 'vendor'].includes(userRole)) {
             return res.status(400).json({ message: 'Invalid role' });
         }
-        if (!name || !String(name).trim()) return res.status(400).json({ message: 'Name is required' });
+        if (!name) return res.status(400).json({ message: 'Name is required' });
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
             return res.status(400).json({ message: 'Enter a valid email address' });
         }
@@ -69,7 +71,7 @@ const registerUser = async (req, res) => {
 
         const agreement = userRole === 'vendor' ? parseVendorAgreement(req.body) : null;
         const user = await User.create({
-            name: String(name).trim(), email, password: hashedPassword, phone: normalizedPhone,
+            name, email, password: hashedPassword, phone: normalizedPhone,
             role: userRole, storeName, idNumber, storeDescription,
             vendorStatus: userRole === 'vendor' ? initialVendorStatus : 'pending',
             vendorAgreementVersion: agreement?.version || null,
@@ -177,7 +179,7 @@ const updateProfile = async (req, res) => {
         if (!user) return res.status(404).json({ message: 'User not found' });
 
         const { name, phone, storeName, storeDescription, profileImage, deliveryFee, deliveryFeePerKm, deliveryFeePerLitre } = req.body;
-        if (name !== undefined) user.name = name;
+        if (name !== undefined) user.name = String(name || '').trim().replace(/\s+/g, ' ');
         if (phone !== undefined) {
             const normalizedPhone = normalizePhone(phone);
             if (!normalizedPhone) return res.status(400).json({ message: 'Enter a valid Kenyan phone number e.g. 0712345678' });
