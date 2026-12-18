@@ -73,7 +73,8 @@ const parseGuestCheckout = (body = {}) => {
     }
 
     const name = clean(firstOf(body.guestName, body.name, body.fullName,
-        guest.name, guest.fullName, addressObj.fullName, addressObj.name), 255);
+        guest.name, guest.fullName, addressObj.fullName, addressObj.name), 255)
+        ?.replace(/\s+/g, ' ') || null;
     const email = optionalEmail(firstOf(body.email, body.guestEmail, guest.email, addressObj.email));
 
     shippingAddress.phone = phone;
