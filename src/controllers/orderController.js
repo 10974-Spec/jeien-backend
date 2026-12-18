@@ -141,7 +141,7 @@ const addOrderItems = async (req, res) => {
             const vendorId = product.vendor?._id || product.vendor;
             if (!vendorId) return res.status(400).json({ message: `Product ${productId} has no vendor assigned` });
             // Import items are not local stock: quantity is sourced after
-            // confirmation/deposit, so local stock never blocks Import.
+            // confirmation/full payment, so local stock never blocks Import.
             if (!importSel.isImport && Number(product.stock) < quantity) {
                 return res.status(400).json({ message: `Only ${product.stock} of ${product.name} left in stock` });
             }
@@ -309,12 +309,12 @@ const addOrderItems = async (req, res) => {
             discount: round2(discount),
             amountPaid: 0,
             deliveryFeePaid: false,
-            // COD: 50% deposit of the server-computed total due now,
-            // remaining 50% on delivery. Upfront methods: 100% now.
-            depositAmount: (isCashOnDelivery(paymentMethod) || importSel.isImport) ? codDepositAmount(totalPrice) : 0,
+            // COD: 50% deposit now, remaining 50% on delivery.
+            // Import/upfront: 100% on order, so no deposit amount.
+            depositAmount: isCashOnDelivery(paymentMethod) ? codDepositAmount(totalPrice) : 0,
             fulfilmentType: importSel.isImport ? 'import' : 'local',
             importMode: importSel.importMode,
-            importStatus: importSel.isImport ? (importSel.importMode==='confirm-first' ? 'quote_pending' : 'deposit_pending') : null,
+            importStatus: importSel.isImport ? (importSel.importMode==='confirm-first' ? 'quote_pending' : 'payment_pending') : null,
             status: importSel.isImport && importSel.importMode==='confirm-first' ? 'quote_pending' : 'pending',
             depositPaid: false,
             deliveryDistanceKm: deliveryQuote.distanceKm,
@@ -330,7 +330,7 @@ const addOrderItems = async (req, res) => {
             shippingZoneName: orderZoneSnapshot.shippingZoneName,
             shippingZoneAreas: orderZoneSnapshot.shippingZoneAreas,
             balanceDue: totalPrice,
-            paymentStatus: importSel.isImport ? (importSel.importMode==='confirm-first' ? 'IMPORT_QUOTE_PENDING' : 'IMPORT_DEPOSIT_PENDING') : 'PENDING',
+            paymentStatus: importSel.isImport ? (importSel.importMode==='confirm-first' ? 'IMPORT_QUOTE_PENDING' : 'IMPORT_PAYMENT_PENDING') : 'PENDING',
             totalPrice,
             buyerAgreementVersion: buyerAgreement.version,
             buyerAgreementAcceptedAt: buyerAgreement.acceptedAt,
@@ -341,9 +341,9 @@ const addOrderItems = async (req, res) => {
         await notifyBuyerSms(buyerSmsPhone,
             `Jeien: order ${orderRef(createdOrder)} received, total KSh ${totalPrice}. `
             + (plan.isImport && plan.importMode==='confirm-first'
-                ? `IMPORT: we confirm availability, final price and arrival estimate first. No payment yet. After you approve the quote, pay 50% deposit, then 50% on delivery. `
+                ? `IMPORT: we confirm availability, final price and arrival estimate first. No payment yet. After you approve the quote, Pay the full amount on order. The full amount includes supplier handling, shipping, customs and warehouse charges. `
                 : plan.isImport
-                ? `IMPORT: pay the 50% deposit of KSh ${plan.depositAmount} now via M-Pesa to start sourcing; pay the remaining 50% (KSh ${plan.balanceDueOnDelivery}) on delivery. Import takes longer than local delivery. `
+                ? `IMPORT: pay the full amount of KSh ${plan.amountDueNow} on order via M-Pesa to start sourcing. The full amount includes supplier handling, shipping, customs and warehouse charges. Import takes longer than local delivery. `
                 : plan.isCod
                 ? `Pay the 50% deposit of KSh ${plan.depositAmount} now via M-Pesa; pay the remaining 50% (KSh ${plan.balanceDueOnDelivery}) on delivery. `
                 : `Pay the full amount of KSh ${totalPrice} upfront via M-Pesa. `)
@@ -534,12 +534,13 @@ const updateOrderToDelivered = async (req, res) => {
     const order = await Order.findById(req.params.id);
 
     if (order) {
-        const cod = isCashOnDelivery(order.paymentMethod) || isImportOrder(order);
+        const cod = isCashOnDelivery(order.paymentMethod);
         if (!order.isPaid) {
             // COD orders may be delivered once the 50% deposit was paid
             // (legacy orders: once their delivery fee was paid under the
             // old rule); the remaining balance is collected at the door.
-            // Non-COD orders still require 100% upfront payment.
+            // Import and upfront orders require 100% payment on order.
+            if (isImportOrder(order)) return res.status(400).json({ message: 'Import orders must be paid in full on order before delivery' });
             if (!cod) return res.status(400).json({ message: 'Order has not been paid' });
             if (!depositCovered(order) && !order.deliveryFeePaid) {
                 const plan = paymentPlanFor(order);

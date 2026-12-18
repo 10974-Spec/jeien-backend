@@ -21,10 +21,10 @@ const rowToOrder = (row) => {
     const cod = isCashOnDelivery(row.payment_method);
     const imp = isImportOrder({ paymentMethod: row.payment_method, importMode: row.import_mode, fulfilmentType: row.fulfilment_type });
     const importMode = imp ? importModeOf({ paymentMethod: row.payment_method, importMode: row.import_mode }) : null;
-    const importStatus = imp ? (row.import_status || (importMode==='confirm-first' ? 'quote_pending' : 'deposit_pending')) : null;
-    const depositAmount = (cod || imp) ? codDepositAmount(totalPrice) : 0;
+    const importStatus = imp ? (['deposit_pending','deposit_paid'].includes(String(row.import_status || '')) && !isPaid ? 'payment_pending' : (row.import_status || (importMode==='confirm-first' ? 'quote_pending' : 'payment_pending'))) : null;
+    const depositAmount = cod ? codDepositAmount(totalPrice) : 0;
     const depositPaid = isPaid || Boolean(row.deposit_paid)
-        || ((cod || imp) && depositAmount > 0 && amountPaid + 0.01 >= depositAmount);
+        || (cod && depositAmount > 0 && amountPaid + 0.01 >= depositAmount);
     const paymentStatus = paymentStatusFor({
         isPaid, paymentMethod: row.payment_method, totalPrice,
         amountPaid, deliveryFeePaid, depositPaid, importMode, importStatus,
@@ -238,7 +238,7 @@ const Order = {
                     data.taxPrice || 0, data.discount || 0,
                     data.amountPaid || 0,
                     Boolean(data.deliveryFeePaid), data.deliveryPaidAt || null,
-                    (isCashOnDelivery(data.paymentMethod) || isImportOrder(data))
+                    isCashOnDelivery(data.paymentMethod)
                         ? codDepositAmount(data.totalPrice) : null,
                     Boolean(data.depositPaid), data.depositPaidAt || null,
                     data.deliveryDistanceKm || 0, data.deliveryVolumeLitres || 0,
@@ -310,9 +310,9 @@ const Order = {
                 order.deliveryWeightKg || 0,
                 order.deliveryAdjustmentKsh || 0,
                 order.deliveryAdjustmentNote || null,
-                (isCashOnDelivery(order.paymentMethod) || isImportOrder(order))
+                isCashOnDelivery(order.paymentMethod)
                     ? codDepositAmount(order.totalPrice) : null,
-                Boolean(order.isPaid || ((isCashOnDelivery(order.paymentMethod) || isImportOrder(order)) && depositCovered(order))),
+                Boolean(order.isPaid || (isCashOnDelivery(order.paymentMethod) && depositCovered(order)) || (isImportOrder(order) && order.depositPaid)),
                 order.depositPaidAt || null,
                 order.fulfilmentType || (isImportOrder(order) ? 'import' : 'local'),
                 order.importMode || null,
