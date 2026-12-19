@@ -111,7 +111,7 @@ const documentLines = (order = {}, kind = 'invoice') => {
         `Total: ${kes(money.totalPrice)}`,
     );
     if (imp) {
-        lines.push(`Fulfilment: IMPORT (${money.importMode === 'confirm-first' ? 'confirm price/ETA first, then pay full amount on order' : 'pay full amount on order now'}) — not local stock, not 7-hour delivery`);
+        lines.push('Fulfilment: IMPORT — not local stock, not 7-hour delivery');
         lines.push(`Import status: ${money.importStatus || 'quote_pending'}`);
         if (money.importEta) lines.push(`Import ETA: ${money.importEta}`);
         if (money.importQuoteTotal) lines.push(`Confirmed import quote total: ${kes(money.importQuoteTotal)}`);
@@ -121,8 +121,7 @@ const documentLines = (order = {}, kind = 'invoice') => {
         } else {
             lines.push(money.depositPaid ? `Full Import amount paid: ${kes(money.fullAmount)}` : `Full Import amount due on order: ${kes(money.amountDueNow)}`);
         }
-        lines.push('Pay the full amount on order. The full amount includes supplier handling, shipping, customs and warehouse charges.');
-        lines.push(`Balance due on delivery: ${kes(0)}`);
+        lines.push('Includes supplier handling, shipping, customs and warehouse charges.');
         lines.push(`${isForm ? 'Amount paid upfront' : 'Amount paid'}: ${kes(money.amountPaid)}`);
     } else if (cod) {
         // COD truth is deposit + balance-on-delivery (= total). Never add
